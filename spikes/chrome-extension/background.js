@@ -77,20 +77,24 @@ async function video(tabId, action) {
 }
 
 // Pause every playing video in this profile (or only `tabId`); answers how
-// many. A tab that cannot be inspected fails the whole command: it may be
-// playing, and Rusty must not then start another video.
+// many, and how many tabs could not be checked: those may be playing, so
+// Rusty then starts nothing.
 async function pause(tabId) {
   const tabs = (await youtubeTabs()).filter(tab => tabId === undefined || tab.id === tabId);
   let paused = 0;
+  let failed = 0;
   for (const tab of tabs) {
-    const state = await video(tab.id, 'getState');
-    if (state.isPlaying) {
-      await video(tab.id, 'pause');
-      lastPlayed = tab.id;
-      paused++;
-    }
+    try {
+      const state = await video(tab.id, 'getState');
+      if (state.isPlaying) {
+        await video(tab.id, 'pause');
+        lastPlayed = tab.id;
+        paused++;
+      }
+    } catch { failed++; }
   }
-  return {paused};
+  if (tabId !== undefined && failed) throw new Error('That YouTube tab did not answer');
+  return {paused, failed};
 }
 
 // Play `tabId`, else the video paused last, else the active one, else any.

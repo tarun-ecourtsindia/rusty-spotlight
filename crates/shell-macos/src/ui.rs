@@ -3574,7 +3574,7 @@ impl Controller {
             // may have opened, and a second copy elsewhere would be worse.
             Some(Err(e)) => match fallback.filter(|_| !crate::browser::uncertain(&e)) {
                 Some(url) => {
-                    eprintln!("[rs] chrome: {e}; opening in the default browser");
+                    eprintln!("[rs] chrome: {}; opening in the default browser", crate::browser::loggable(&e));
                     self.dismiss();
                     open_in_default_browser(&url);
                 }
@@ -4441,7 +4441,7 @@ impl Controller {
                     }
                     match crate::browser::open_in_profile(&dir, url) {
                         Ok(rx) => return self.wait_for_chrome(rx, Some(url.clone()), None, false),
-                        Err(e) => eprintln!("[rs] chrome: {e}; opening in the default browser"),
+                        Err(e) => eprintln!("[rs] chrome: {}; opening in the default browser", crate::browser::loggable(&e)),
                     }
                 }
                 self.dismiss();

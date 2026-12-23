@@ -39,7 +39,7 @@ pub const DEFAULT_PORT: u16 = 47321;
 const PROTOCOL: u32 = 2;
 /// The extension version this build expects. An older one is asked to reload
 /// itself, which picks up its files from disk.
-const EXTENSION_VERSION: &str = "0.0.4";
+const EXTENSION_VERSION: &str = "0.0.5";
 /// How long a command waits for Chrome before it is reported as failed.
 pub const COMMAND_DEADLINE: Duration = Duration::from_secs(3);
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -518,7 +518,10 @@ pub fn sync(config: &crate::config::Config) {
         LISTENING.store(true, Ordering::Release);
         eprintln!("[rs] chrome: on again");
         std::thread::spawn(|| {
-            if let Ok(mut s) = state().lock() {
+            // Switched off again meanwhile: that thread owns the state now.
+            if let Ok(mut s) = state().lock()
+                && ENABLED.load(Ordering::Acquire)
+            {
                 s.listening = true;
                 refresh_files(&mut s);
                 publish(&mut s);
@@ -530,6 +533,8 @@ pub fn sync(config: &crate::config::Config) {
         // Off the main thread: the state lock may be held by a file read.
         std::thread::spawn(|| {
             let sockets: Vec<Arc<TcpStream>> = match state().lock() {
+                // Switched on again meanwhile: nothing to forget.
+                Ok(_) if ENABLED.load(Ordering::Acquire) => return,
                 Ok(mut s) => {
                     let sockets = s.conns.values().map(|c| c.socket.clone()).collect();
                     s.conns.clear();
@@ -1029,7 +1034,7 @@ fn call(dir: &str, command_json: serde_json::Value) -> Answer {
 }
 
 /// An error fit for the log: Chrome's own messages can quote a page address.
-fn loggable(error: &str) -> &str {
+pub fn loggable(error: &str) -> &str {
     if error.contains("://") || error.contains('@') { "an error naming a page (hidden)" } else { error }
 }
 
@@ -1090,6 +1095,11 @@ pub fn playback(what: Playback, tab: Option<(String, String)>) -> std::sync::mps
                                 paused += n;
                                 log.push(format!("{dir}: paused {n}"));
                                 *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
+                            }
+                            let unknown = data.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if unknown > 0 {
+                                log.push(format!("{dir}: {unknown} tabs not checked"));
+                                failures.push(format!("{}: {unknown} YouTube tab{} did not answer", name(dir), if unknown == 1 { "" } else { "s" }));
                             }
                         }
                         Err(e) => {
