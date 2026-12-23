@@ -7,9 +7,11 @@
 //!   (`Local State`, `<profile>/Bookmarks`, `<profile>/AccountBookmarks`),
 //!   so every profile is searchable, even with Chrome closed. Reading them
 //!   needs Full Disk Access.
-//! - A connection's profile is found by its account email, else by a token
-//!   the extension keeps in its storage. A connection that matches neither,
-//!   or matches more than one profile, contributes no tabs: never a guess.
+//! - Each side proves itself before anything flows: the extension keeps a
+//!   random token in its storage, and both answer a challenge with it (HMAC),
+//!   Rusty by reading it from Chrome's files. Where the token was found names
+//!   the profile; a token found in two profiles (a copied profile) is settled
+//!   by the account email, or contributes no tabs: never a guess.
 //! - Searches read an immutable [`Snapshot`], rebuilt off the main thread
 //!   whenever something changes, so typing never waits on Chrome.
 //!
@@ -19,6 +21,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,18 +31,20 @@ use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::protocol::{Role, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
 
-/// The spike extension's ID, fixed by the `key` in its manifest.
 /// Where Chrome is installed; its icon marks tab rows.
 pub const CHROME_APP: &str = "/Applications/Google Chrome.app";
+/// The extension's ID, fixed by the `key` in its manifest.
 pub const SPIKE_EXTENSION_ID: &str = "fdaphhjceobnkommiplkcehgfpdkamic";
 pub const DEFAULT_PORT: u16 = 47321;
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 /// The extension version this build expects. An older one is asked to reload
 /// itself, which picks up its files from disk.
-const EXTENSION_VERSION: &str = "0.0.3";
+const EXTENSION_VERSION: &str = "0.0.4";
 /// How long a command waits for Chrome before it is reported as failed.
 pub const COMMAND_DEADLINE: Duration = Duration::from_secs(3);
 const PING_EVERY: Duration = Duration::from_secs(20);
+/// A connection that sent nothing for this long, pongs included, is closed.
+const SILENT_AFTER: Duration = Duration::from_secs(70);
 const TICK: Duration = Duration::from_secs(5);
 const MAX_MESSAGE: usize = 16 << 20;
 
@@ -135,29 +140,6 @@ pub fn dir_for_email(profiles: &[ChromeProfile], email: &str) -> Option<String> 
     if found.next().is_some() { None } else { Some(first.dir.clone()) }
 }
 
-/// The profile whose extension storage holds `token`, if exactly one does.
-/// The extension wrote it to `chrome.storage.local`, which Chrome keeps in
-/// `<profile>/Local Extension Settings/<extension id>/` as LevelDB files.
-pub fn dir_for_token(root: &Path, profiles: &[ChromeProfile], extension_id: &str, token: &str) -> Option<String> {
-    if token.len() < 16 || !valid_dir(extension_id) {
-        return None;
-    }
-    let needle = token.as_bytes();
-    let holds = |dir: &str| -> bool {
-        let folder = root.join(dir).join("Local Extension Settings").join(extension_id);
-        let Ok(entries) = std::fs::read_dir(folder) else { return false };
-        entries.flatten().any(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            (name.ends_with(".log") || name.ends_with(".ldb"))
-                && std::fs::read(entry.path()).is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
-        })
-    };
-    let mut found = profiles.iter().filter(|p| holds(&p.dir));
-    let first = found.next()?;
-    if found.next().is_some() { None } else { Some(first.dir.clone()) }
-}
-
 // ------------------------------------------------------------ the index
 
 /// How a connection's profile was established.
@@ -197,10 +179,17 @@ impl Snapshot {
     }
 }
 
+type Writer = Arc<Mutex<WebSocket<TcpStream>>>;
+
 struct Conn {
     extension_id: String,
     connected_at: f64,
+    /// The profile whose tabs this connection gives, while that profile is
+    /// in `Local State`.
     dir: Option<String>,
+    /// The profile the handshake proved, kept while `Local State` cannot be
+    /// read so the connection comes back when it can.
+    proven: Option<(String, Identity)>,
     identity: Option<Identity>,
     /// Why no profile was matched, when none was.
     unmatched: Option<String>,
@@ -208,8 +197,12 @@ struct Conn {
     last_snapshot_bytes: usize,
     /// What the hello said; commands go only to [`EXTENSION_VERSION`].
     extension_version: String,
-    writer: Arc<Mutex<WebSocket<TcpStream>>>,
+    writer: Writer,
+    /// The same socket, to close it without waiting on a write.
+    socket: Arc<TcpStream>,
     last_ping: Instant,
+    /// When anything last arrived from it.
+    heard: Instant,
 }
 
 #[derive(Default)]
@@ -237,12 +230,12 @@ fn current() -> &'static Mutex<Arc<Snapshot>> {
     SNAPSHOT.get_or_init(Mutex::default)
 }
 
-/// The latest snapshot. Cheap: a shared pointer.
 /// The snapshot's revision: it changes whenever tabs or bookmarks do.
 pub fn revision() -> u64 {
     current().lock().map(|s| s.revision).unwrap_or(0)
 }
 
+/// The latest snapshot. Cheap: a shared pointer.
 pub fn snapshot() -> Arc<Snapshot> {
     current().lock().map(|s| s.clone()).unwrap_or_default()
 }
@@ -279,9 +272,30 @@ fn publish(s: &mut State) {
     }
     let snapshot = Arc::new(Snapshot { revision: s.revision, profiles, entries });
     save_status(s, &snapshot);
+    if let Ok(mut links) = links().lock() {
+        links.clear();
+        for (id, conn) in &s.conns {
+            if let Some(dir) = &conn.dir {
+                links.insert(dir.clone(), Link { conn: *id, current: conn.extension_version == EXTENSION_VERSION, writer: conn.writer.clone() });
+            }
+        }
+    }
     if let Ok(mut slot) = current().lock() {
         *slot = snapshot;
     }
+}
+
+/// Where commands for a profile go, kept apart from the state so the main
+/// thread never waits on a file read. Rebuilt by [`publish`].
+struct Link {
+    conn: u64,
+    current: bool,
+    writer: Writer,
+}
+
+fn links() -> &'static Mutex<HashMap<String, Link>> {
+    static LINKS: OnceLock<Mutex<HashMap<String, Link>>> = OnceLock::new();
+    LINKS.get_or_init(Mutex::default)
 }
 
 #[derive(Serialize)]
@@ -341,10 +355,13 @@ fn save_status(s: &State, snapshot: &Snapshot) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(text) = serde_json::to_string_pretty(&file) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        // Private from the first byte: created 0600, never widened.
+        let _ = std::fs::remove_file(&tmp);
+        let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(text.as_bytes()));
+        if written.is_ok() {
             let _ = std::fs::rename(tmp, &path);
         }
     }
@@ -367,26 +384,33 @@ fn refresh_files(s: &mut State) -> bool {
                 s.profiles = list;
                 s.chrome_error = None;
                 s.seen.insert(local_state, stamp);
+                // A profile that disappeared takes its bookmarks and tabs with
+                // it; one that is back brings its proven connection back.
+                let dirs: Vec<String> = s.profiles.iter().map(|p| p.dir.clone()).collect();
+                s.bookmarks.retain(|dir, _| dirs.contains(dir));
+                for conn in s.conns.values_mut() {
+                    let Some((dir, how)) = conn.proven.clone() else { continue };
+                    if dirs.contains(&dir) {
+                        conn.dir = Some(dir);
+                        conn.identity = Some(how);
+                        conn.unmatched = None;
+                    } else {
+                        conn.dir = None;
+                        conn.identity = None;
+                        conn.unmatched = Some("profile no longer in Local State".into());
+                    }
+                }
+                changed = true;
             }
             Err(e) => {
+                // Chrome may be rewriting the file: keep what was read last.
                 if s.chrome_error.as_deref() != Some(&e) {
                     eprintln!("[rs] chrome: {e}");
+                    s.chrome_error = Some(e);
+                    changed = true;
                 }
-                s.chrome_error = Some(e);
-                s.profiles.clear();
             }
         }
-        // A profile that disappeared takes its bookmarks and connection with it.
-        let dirs: Vec<String> = s.profiles.iter().map(|p| p.dir.clone()).collect();
-        s.bookmarks.retain(|dir, _| dirs.contains(dir));
-        for conn in s.conns.values_mut() {
-            if conn.dir.as_ref().is_some_and(|d| !dirs.contains(d)) {
-                conn.dir = None;
-                conn.identity = None;
-                conn.unmatched = Some("profile no longer in Local State".into());
-            }
-        }
-        changed = true;
     }
     for p in s.profiles.clone() {
         let folder = root.join(&p.dir);
@@ -411,11 +435,21 @@ enum Incoming {
     Hello {
         version: u32,
         #[serde(default)]
+        extension_version: String,
+        /// Protocol 2: the extension's challenge to Rusty.
+        #[serde(default)]
+        nonce: String,
+        /// Protocol 1 only, from an extension that must reload.
+        #[serde(default)]
         email: String,
         #[serde(default)]
         token: String,
+    },
+    /// Protocol 2: the extension's answer to Rusty's challenge.
+    Identify {
+        proof: String,
         #[serde(default)]
-        extension_version: String,
+        email: String,
     },
     /// The answer to a command Rusty sent.
     Result {
@@ -448,9 +482,77 @@ fn ws_config() -> WebSocketConfig {
     config
 }
 
-/// Start serving the extension on 127.0.0.1:`port` and watching Chrome's
-/// files. Accepts only the given extension IDs as the WebSocket `Origin`.
-pub fn start(port: u16, allowed: Vec<String>) {
+/// Whether the plugin is on. The listener, once bound, stays bound; while
+/// the plugin is off it drops every connection.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static STARTED: AtomicBool = AtomicBool::new(false);
+static LISTENING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the index is running: the plugin is on and the port was bound.
+/// Asked on every keystroke, so it never waits on a lock.
+pub fn running() -> bool {
+    LISTENING.load(Ordering::Acquire)
+}
+
+/// Follow `[plugins.chrome]`: on, serve and watch; off, close every
+/// connection and forget every tab and bookmark. Called at start and after
+/// every config change; does nothing when nothing changed.
+pub fn sync(config: &crate::config::Config) {
+    let on = crate::plugins::is_on(config, "chrome");
+    let was = ENABLED.swap(on, Ordering::AcqRel);
+    if on && !STARTED.load(Ordering::Acquire) {
+        if was {
+            return; // the bind failed earlier; it is not retried
+        }
+        let port = config.option("chrome", "port").and_then(|v| v.as_integer()).and_then(|p| u16::try_from(p).ok()).unwrap_or(DEFAULT_PORT);
+        let mut allowed: Vec<String> = config
+            .option("chrome", "extension_ids")
+            .and_then(|v| v.as_array())
+            .map(|list| list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        if allowed.is_empty() {
+            allowed.push(SPIKE_EXTENSION_ID.to_string());
+        }
+        start(port, allowed);
+    } else if on && !was {
+        LISTENING.store(true, Ordering::Release);
+        eprintln!("[rs] chrome: on again");
+        std::thread::spawn(|| {
+            if let Ok(mut s) = state().lock() {
+                s.listening = true;
+                refresh_files(&mut s);
+                publish(&mut s);
+            }
+        });
+    } else if !on && was {
+        LISTENING.store(false, Ordering::Release);
+        eprintln!("[rs] chrome: off; closing connections and forgetting tabs");
+        // Off the main thread: the state lock may be held by a file read.
+        std::thread::spawn(|| {
+            let sockets: Vec<Arc<TcpStream>> = match state().lock() {
+                Ok(mut s) => {
+                    let sockets = s.conns.values().map(|c| c.socket.clone()).collect();
+                    s.conns.clear();
+                    s.profiles.clear();
+                    s.bookmarks.clear();
+                    s.seen.clear();
+                    s.listening = false;
+                    publish(&mut s);
+                    sockets
+                }
+                Err(_) => Vec::new(),
+            };
+            for socket in sockets {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+            fail_where(|_| true, NO_ANSWER_CLOSED);
+        });
+    }
+}
+
+/// Bind 127.0.0.1:`port` and start watching Chrome's files. Accepts only the
+/// given extension IDs as the WebSocket `Origin`.
+fn start(port: u16, allowed: Vec<String>) {
     {
         let Ok(mut s) = state().lock() else { return };
         s.port = port;
@@ -468,15 +570,19 @@ pub fn start(port: u16, allowed: Vec<String>) {
             return;
         }
     };
+    STARTED.store(true, Ordering::Release);
+    LISTENING.store(true, Ordering::Release);
     if let Ok(mut s) = state().lock() {
         s.listening = true;
-        LISTENING.store(true, std::sync::atomic::Ordering::Relaxed);
         publish(&mut s);
         eprintln!("[rs] chrome: listening on 127.0.0.1:{port}; {} Chrome profiles read", s.profiles.len());
     }
     std::thread::spawn(move || {
         let mut next = 0u64;
         for stream in listener.incoming().flatten() {
+            if !ENABLED.load(Ordering::Acquire) {
+                continue; // dropped, so closed: the plugin is off
+            }
             next += 1;
             let (allowed, id) = (allowed.clone(), next);
             std::thread::spawn(move || serve(stream, id, &allowed));
@@ -485,32 +591,44 @@ pub fn start(port: u16, allowed: Vec<String>) {
     std::thread::spawn(tick);
 }
 
-/// Every few seconds: notice changed Chrome files, and keep each extension's
-/// worker awake with a message once in a while.
+/// Every few seconds: notice changed Chrome files, keep each extension's
+/// worker awake, close connections that went silent, and fail commands that
+/// were never answered.
 fn tick() {
     loop {
         std::thread::sleep(TICK);
-        let writers: Vec<Arc<Mutex<WebSocket<TcpStream>>>> = {
+        if !ENABLED.load(Ordering::Acquire) {
+            continue;
+        }
+        let (pings, silent): (Vec<Writer>, Vec<(u64, Arc<TcpStream>)>) = {
             let Ok(mut s) = state().lock() else { return };
             if refresh_files(&mut s) {
                 publish(&mut s);
             }
-            s.conns
+            let silent = s.conns.iter().filter(|(_, c)| c.heard.elapsed() > SILENT_AFTER).map(|(id, c)| (*id, c.socket.clone())).collect();
+            let pings = s
+                .conns
                 .values_mut()
                 .filter(|c| c.last_ping.elapsed() >= PING_EVERY)
                 .map(|c| {
                     c.last_ping = Instant::now();
                     c.writer.clone()
                 })
-                .collect()
+                .collect();
+            (pings, silent)
         };
-        // Outside the state lock: a slow socket must not hold up searches.
-        for writer in writers {
+        // Outside the state lock: a slow socket must not hold up anything else.
+        for (id, socket) in silent {
+            eprintln!("[rs] chrome: connection {id} went silent; closing it");
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        for writer in pings {
             if let Ok(mut ws) = writer.lock() {
                 // A failed write shows up on the reader, which cleans up.
                 let _ = ws.send(Message::Text(r#"{"type":"ping"}"#.into()));
             }
         }
+        fail_where(|w| w.sent.elapsed() > COMMAND_DEADLINE + Duration::from_secs(2), NO_ANSWER_LATE);
     }
 }
 
@@ -527,6 +645,8 @@ fn serve(stream: TcpStream, id: u64, allowed: &[String]) {
         extension_id = ext.to_string();
         Ok(response)
     };
+    // A client that never finishes the upgrade must not hold a thread forever.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut reader = match tungstenite::accept_hdr_with_config(stream, check, Some(ws_config())) {
         Ok(ws) => ws,
         Err(_) => {
@@ -537,28 +657,30 @@ fn serve(stream: TcpStream, id: u64, allowed: &[String]) {
             return;
         }
     };
+    // From here silence is caught by `tick`.
+    let _ = reader.get_ref().set_read_timeout(None);
     // The reader thread only reads; every write goes through `writer`, a
     // second WebSocket over the same socket, so writes never interleave.
-    let writer = match reader.get_ref().try_clone() {
-        Ok(stream) => {
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-            Arc::new(Mutex::new(WebSocket::from_raw_socket(stream, Role::Server, Some(ws_config()))))
-        }
-        Err(_) => return,
-    };
+    // `socket` is a third handle, to close the connection without a lock.
+    let (Ok(write_half), Ok(socket)) = (reader.get_ref().try_clone(), reader.get_ref().try_clone()) else { return };
+    let _ = write_half.set_write_timeout(Some(Duration::from_secs(5)));
+    let writer: Writer = Arc::new(Mutex::new(WebSocket::from_raw_socket(write_half, Role::Server, Some(ws_config()))));
     eprintln!("[rs] chrome: connection {id} from extension {extension_id}");
     if let Ok(mut s) = state().lock() {
         let conn = Conn {
             extension_id: extension_id.clone(),
             connected_at: now(),
             dir: None,
+            proven: None,
             identity: None,
-            unmatched: Some("waiting for hello".into()),
+            unmatched: Some("waiting for the handshake".into()),
             tabs: Vec::new(),
             last_snapshot_bytes: 0,
             extension_version: String::new(),
             writer: writer.clone(),
+            socket: Arc::new(socket),
             last_ping: Instant::now(),
+            heard: Instant::now(),
         };
         s.conns.insert(id, conn);
         publish(&mut s);
@@ -566,14 +688,7 @@ fn serve(stream: TcpStream, id: u64, allowed: &[String]) {
     let reason = read_loop(&mut reader, id, &extension_id, &writer);
     eprintln!("[rs] chrome: connection {id} closed: {reason}");
     // Commands still waiting on this connection will not be answered.
-    if let Ok(mut waiting) = pending().lock() {
-        let lost: Vec<u64> = waiting.iter().filter(|(_, (conn, _))| *conn == id).map(|(k, _)| *k).collect();
-        for request in lost {
-            if let Some((_, reply)) = waiting.remove(&request) {
-                let _ = reply.send(Err("Chrome disconnected before answering".into()));
-            }
-        }
-    }
+    fail_where(|w| w.conn == id, NO_ANSWER_CLOSED);
     if let Ok(mut s) = state().lock() {
         s.conns.remove(&id);
         publish(&mut s);
@@ -586,7 +701,19 @@ fn send(writer: &Mutex<WebSocket<TcpStream>>, text: String) {
     }
 }
 
+/// Where a connection is in the handshake. Each side proves it can read the
+/// token the extension keeps in its own storage: the extension because it
+/// wrote it, Rusty because it reads Chrome's files. Until both have, tabs
+/// and answers are ignored here and commands are ignored there.
+enum Handshake {
+    Waiting,
+    /// Rusty answered; the extension must now answer `nonce`.
+    Proved { nonce: String, candidates: Vec<(String, String)> },
+    Trusted,
+}
+
 fn read_loop(reader: &mut WebSocket<TcpStream>, id: u64, extension_id: &str, writer: &Mutex<WebSocket<TcpStream>>) -> String {
+    let mut handshake = Handshake::Waiting;
     loop {
         let text = match reader.read() {
             Ok(Message::Text(text)) => text,
@@ -594,38 +721,79 @@ fn read_loop(reader: &mut WebSocket<TcpStream>, id: u64, extension_id: &str, wri
             Ok(_) => continue,
             Err(e) => return e.to_string(),
         };
+        if let Ok(mut s) = state().lock()
+            && let Some(conn) = s.conns.get_mut(&id)
+        {
+            conn.heard = Instant::now();
+        }
+        let trusted = matches!(handshake, Handshake::Trusted);
         match serde_json::from_str::<Incoming>(&text) {
+            Ok(Incoming::Hello { version: 1, email, token, extension_version, .. }) => {
+                // From before the handshake existed: all it can do is reload
+                // and pick up the new files. Once per profile per run, so a
+                // copy on disk that is still old does not reload forever.
+                if !ask_reload(format!("1\0{email}\0{token}"), 1) {
+                    return "old extension; reload it in chrome://extensions".into();
+                }
+                eprintln!("[rs] chrome: connection {id} runs extension {extension_version:?}; asking it to reload");
+                send(writer, r#"{"type":"reload"}"#.to_string());
+            }
             Ok(Incoming::Hello { version, .. }) if version != PROTOCOL => {
                 send(writer, format!(r#"{{"type":"error","message":"Rusty Spotlight speaks protocol {PROTOCOL}; reload the extension after updating both"}}"#));
                 return format!("protocol {version} refused");
             }
-            Ok(Incoming::Hello { email, token, extension_version, .. }) => {
-                // Reload from disk, once per profile per run: a copy on disk
-                // that is still old must not reload on every reconnect.
-                static ASKED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-                let first = ASKED.get_or_init(Mutex::default).lock().is_ok_and(|mut asked| asked.insert(format!("{email}\0{token}")));
-                if extension_version != EXTENSION_VERSION && first {
-                    eprintln!("[rs] chrome: connection {id} runs extension {extension_version:?}; asking it to reload");
+            Ok(Incoming::Hello { nonce, extension_version, .. }) => {
+                if !matches!(handshake, Handshake::Waiting) || !(16..=128).contains(&nonce.len()) || !nonce.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return "bad hello".into();
+                }
+                let profiles: Vec<String> = match state().lock() {
+                    Ok(mut s) => {
+                        if let Some(conn) = s.conns.get_mut(&id) {
+                            conn.extension_version = extension_version;
+                        }
+                        s.profiles.iter().map(|p| p.dir.clone()).collect()
+                    }
+                    Err(_) => Vec::new(),
+                };
+                // Read outside the lock: these are Chrome's database files.
+                let root = chrome_root();
+                let candidates: Vec<(String, String)> =
+                    profiles.iter().flat_map(|dir| tokens_in(&root, dir, extension_id).into_iter().map(move |token| (dir.clone(), token))).collect();
+                if candidates.is_empty() {
+                    set_unmatched(id, "no profile holds this extension's token (Full Disk Access?)");
+                }
+                let proofs: Vec<String> = candidates.iter().map(|(_, token)| hmac_hex(token, &format!("rusty:{nonce}"))).collect();
+                let ours = random_hex(16);
+                send(writer, serde_json::json!({"type": "prove", "nonce": ours, "proofs": proofs}).to_string());
+                handshake = Handshake::Proved { nonce: ours, candidates };
+            }
+            Ok(Incoming::Identify { proof, email }) => {
+                let Handshake::Proved { nonce, candidates } = &handshake else { return "identify out of turn".into() };
+                let mut dirs: Vec<String> =
+                    candidates.iter().filter(|(_, token)| hmac_hex(token, &format!("ext:{nonce}")) == proof).map(|(dir, _)| dir.clone()).collect();
+                dirs.dedup();
+                if dirs.is_empty() {
+                    return "the extension could not prove its profile".into();
+                }
+                handshake = Handshake::Trusted;
+                let version = identify(id, &dirs, &email);
+                if version != EXTENSION_VERSION && ask_reload(format!("2\0{version}"), 10) {
+                    eprintln!("[rs] chrome: connection {id} runs extension {version:?}; asking it to reload");
                     send(writer, r#"{"type":"reload"}"#.to_string());
                 }
-                if let Ok(mut s) = state().lock() {
-                    if let Some(conn) = s.conns.get_mut(&id) {
-                        conn.extension_version = extension_version;
-                    }
-                }
-                identify(id, extension_id, &email, &token)
             }
-            Ok(Incoming::Result { id: request, ok, error, data }) => {
-                let waiting = pending().lock().ok().and_then(|mut p| p.remove(&request));
-                if let Some((_, reply)) = waiting {
-                    let _ = reply.send(if ok { Ok(data) } else { Err(if error.is_empty() { "Chrome refused".into() } else { error }) });
+            Ok(Incoming::Result { id: request, ok, error, data }) if trusted => {
+                // Only the connection the command went to may answer it.
+                let waiting = pending().lock().ok().and_then(|mut p| if p.get(&request).is_some_and(|w| w.conn == id) { p.remove(&request) } else { None });
+                if let Some(w) = waiting {
+                    let _ = w.reply.send(if ok { Ok(data) } else { Err(if error.is_empty() { "Chrome refused".into() } else { error }) });
                 }
             }
-            Ok(Incoming::Tabs { tabs }) => {
+            Ok(Incoming::Tabs { tabs }) if trusted => {
                 let bytes = text.len();
                 if let Ok(mut s) = state().lock() {
                     if let Some(conn) = s.conns.get_mut(&id) {
-                        let dir = conn.dir.clone().unwrap_or_default();
+                        let dir = conn.proven.as_ref().map(|(dir, _)| dir.clone()).unwrap_or_default();
                         conn.tabs = tabs
                             .into_iter()
                             .filter(|t| !t.url.is_empty())
@@ -639,58 +807,129 @@ fn read_loop(reader: &mut WebSocket<TcpStream>, id: u64, extension_id: &str, wri
                     }
                 }
             }
-            Ok(Incoming::Pong) | Err(_) => {}
+            Ok(Incoming::Result { .. } | Incoming::Tabs { .. } | Incoming::Pong) | Err(_) => {}
         }
     }
 }
 
-/// Match a connection to its profile. A unique email wins; otherwise a unique
-/// token; otherwise none. A newer connection for a profile replaces an older one.
-fn identify(id: u64, extension_id: &str, email: &str, token: &str) {
-    let root = chrome_root();
-    let Ok(mut s) = state().lock() else { return };
-    refresh_files(&mut s);
-    let by_email = dir_for_email(&s.profiles, email);
-    let found = match by_email {
-        Some(dir) => Some((dir, Identity::Email)),
-        None => dir_for_token(&root, &s.profiles, extension_id, token).map(|dir| (dir, Identity::Token)),
+/// Whether to ask a connection described by `key` to reload: at most
+/// `limit` times per run.
+fn ask_reload(key: String, limit: u32) -> bool {
+    static ASKED: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+    let Ok(mut asked) = ASKED.get_or_init(Mutex::default).lock() else { return false };
+    let count = asked.entry(key).or_insert(0);
+    *count += 1;
+    *count <= limit
+}
+
+fn set_unmatched(id: u64, why: &str) {
+    if let Ok(mut s) = state().lock()
+        && let Some(conn) = s.conns.get_mut(&id)
+    {
+        conn.unmatched = Some(why.into());
+        publish(&mut s);
+    }
+}
+
+/// Every `rstok-<uuid>` the extension `extension_id` stored in profile `dir`.
+/// Chrome keeps `chrome.storage.local` in
+/// `<profile>/Local Extension Settings/<extension id>/` as LevelDB files.
+fn tokens_in(root: &Path, dir: &str, extension_id: &str) -> Vec<String> {
+    const PREFIX: &[u8] = b"rstok-";
+    const UUID: usize = 36;
+    if !valid_dir(dir) || !valid_dir(extension_id) {
+        return Vec::new();
+    }
+    let folder = root.join(dir).join("Local Extension Settings").join(extension_id);
+    let Ok(files) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut found: Vec<String> = Vec::new();
+    for file in files.flatten() {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if !(name.ends_with(".log") || name.ends_with(".ldb")) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(file.path()) else { continue };
+        let mut from = 0;
+        while let Some(at) = bytes[from..].windows(PREFIX.len()).position(|w| w == PREFIX) {
+            let start = from + at;
+            if let Some(token) = bytes.get(start..start + PREFIX.len() + UUID)
+                && token[PREFIX.len()..].iter().all(|b| b.is_ascii_hexdigit() || *b == b'-')
+            {
+                let token = String::from_utf8_lossy(token).into_owned();
+                if !found.contains(&token) {
+                    found.push(token);
+                }
+            }
+            from = start + PREFIX.len();
+        }
+    }
+    found
+}
+
+fn hmac_hex(key: &str, message: &str) -> String {
+    use hmac::{Hmac, Mac};
+    let Ok(mut mac) = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()) else { return String::new() };
+    mac.update(message.as_bytes());
+    mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn random_hex(bytes: usize) -> String {
+    use std::io::Read;
+    let mut buf = vec![0u8; bytes];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf)).is_err() {
+        // Not expected on macOS; still differs per connection.
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        buf = t.to_le_bytes().iter().cycle().take(bytes).copied().collect();
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Attach a proven connection to its profile and return its extension
+/// version. `dirs` are the profiles holding its token: more than one only
+/// for a copied profile, where the account email decides, or nothing does.
+/// A newer connection for a profile replaces an older one.
+fn identify(id: u64, dirs: &[String], email: &str) -> String {
+    let Ok(mut s) = state().lock() else { return String::new() };
+    let found = match dirs {
+        [one] => Some((one.clone(), Identity::Token)),
+        _ => {
+            let among: Vec<ChromeProfile> = s.profiles.iter().filter(|p| dirs.contains(&p.dir)).cloned().collect();
+            dir_for_email(&among, email).map(|dir| (dir, Identity::Email))
+        }
     };
-    let replaced: Vec<Arc<Mutex<WebSocket<TcpStream>>>> = match &found {
-        Some((dir, _)) => s.conns.iter().filter(|(other, c)| **other != id && c.dir.as_deref() == Some(dir)).map(|(_, c)| c.writer.clone()).collect(),
+    let replaced: Vec<u64> = match &found {
+        Some((dir, _)) => s.conns.iter().filter(|(other, c)| **other != id && c.proven.as_ref().is_some_and(|(d, _)| d == dir)).map(|(k, _)| *k).collect(),
         None => Vec::new(),
     };
-    let why = if s.chrome_error.is_some() { "Chrome's files are unreadable (Full Disk Access?)" } else { "no unique profile for this email or token" };
-    let found_dir = found.as_ref().map(|(dir, _)| dir.clone());
+    let mut version = String::new();
     if let Some(conn) = s.conns.get_mut(&id) {
+        version = conn.extension_version.clone();
         match found {
             Some((dir, how)) => {
                 eprintln!("[rs] chrome: connection {id} is profile {dir} (by {how:?})");
                 for tab in &mut conn.tabs {
                     tab.profile = dir.clone();
                 }
+                conn.proven = Some((dir.clone(), how));
                 conn.dir = Some(dir);
                 conn.identity = Some(how);
                 conn.unmatched = None;
             }
             None => {
-                eprintln!("[rs] chrome: connection {id}: {why}");
-                conn.unmatched = Some(why.into());
+                eprintln!("[rs] chrome: connection {id}: its token is in {} profiles and the email does not decide", dirs.len());
+                conn.unmatched = Some("copied profile: the token is in more than one".into());
             }
         }
     }
     // The older connection's tabs stop counting now; its reader ends when the socket closes.
-    let ids: Vec<u64> = s.conns.iter().filter(|(other, c)| **other != id && found_dir.is_some() && c.dir == found_dir).map(|(k, _)| *k).collect();
-    for other in ids {
-        s.conns.remove(&other);
-    }
+    let sockets: Vec<Arc<TcpStream>> = replaced.iter().filter_map(|k| s.conns.remove(k)).map(|c| c.socket).collect();
     publish(&mut s);
     drop(s);
-    for writer in replaced {
-        if let Ok(mut ws) = writer.lock() {
-            let _ = ws.close(None);
-            let _ = ws.flush();
-        }
+    for socket in sockets {
+        let _ = socket.shutdown(std::net::Shutdown::Both);
     }
+    version
 }
 
 // ------------------------------------------------------------ commands
@@ -699,42 +938,74 @@ fn identify(id: u64, extension_id: &str, email: &str, token: &str) {
 pub type Answer = Result<serde_json::Value, String>;
 type Reply = std::sync::mpsc::Sender<Answer>;
 
-/// Commands sent to an extension and not yet answered: request id to
-/// (connection id, where the answer goes).
-fn pending() -> &'static Mutex<HashMap<u64, (u64, Reply)>> {
-    static PENDING: OnceLock<Mutex<HashMap<u64, (u64, Reply)>>> = OnceLock::new();
+/// Errors that leave open whether Chrome acted: nothing is retried elsewhere.
+const NO_ANSWER_CLOSED: &str = "No answer from Chrome: the connection closed";
+const NO_ANSWER_LATE: &str = "No answer from Chrome in time";
+
+/// Whether `error` leaves open whether Chrome acted.
+pub fn uncertain(error: &str) -> bool {
+    error.starts_with("No answer from Chrome")
+}
+
+struct Waiting {
+    conn: u64,
+    reply: Reply,
+    sent: Instant,
+}
+
+/// Commands sent to an extension and not yet answered, by request id.
+fn pending() -> &'static Mutex<HashMap<u64, Waiting>> {
+    static PENDING: OnceLock<Mutex<HashMap<u64, Waiting>>> = OnceLock::new();
     PENDING.get_or_init(Mutex::default)
+}
+
+/// Answer every waiting command that `pick` chooses with `why`.
+fn fail_where(pick: impl Fn(&Waiting) -> bool, why: &str) {
+    let gone: Vec<Waiting> = match pending().lock() {
+        Ok(mut waiting) => {
+            let keys: Vec<u64> = waiting.iter().filter(|(_, w)| pick(w)).map(|(k, _)| *k).collect();
+            keys.iter().filter_map(|k| waiting.remove(k)).collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    for w in gone {
+        let _ = w.reply.send(Err(why.into()));
+    }
 }
 
 /// Send `command` (a JSON object without `id`) to the extension connected in
 /// profile `dir`. The answer arrives on the returned channel; the caller
-/// applies [`COMMAND_DEADLINE`].
+/// applies [`COMMAND_DEADLINE`]. Never waits on the state lock or the
+/// socket: the write happens on a thread of its own.
 fn command(dir: &str, mut command: serde_json::Value) -> Result<std::sync::mpsc::Receiver<Answer>, String> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let (conn_id, writer) = {
-        let s = state().lock().map_err(|_| "Chrome state unavailable".to_string())?;
-        let (conn_id, conn) = s.conns.iter().find(|(_, c)| c.dir.as_deref() == Some(dir)).ok_or("That Chrome profile is not connected")?;
-        if conn.extension_version != EXTENSION_VERSION {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let (conn, writer) = {
+        let links = links().lock().map_err(|_| "Chrome state unavailable".to_string())?;
+        let link = links.get(dir).ok_or("That Chrome profile is not connected")?;
+        if !link.current {
             // An old extension would never answer: say so now, not in 3 s.
             return Err("The Rusty Spotlight extension in Chrome is out of date: reload it in chrome://extensions".into());
         }
-        (*conn_id, conn.writer.clone())
+        (link.conn, link.writer.clone())
     };
-    let request = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let request = NEXT.fetch_add(1, Ordering::Relaxed);
     command["id"] = request.into();
     let (tx, rx) = std::sync::mpsc::channel();
     if let Ok(mut waiting) = pending().lock() {
-        waiting.insert(request, (conn_id, tx));
+        waiting.insert(request, Waiting { conn, reply: tx, sent: Instant::now() });
     }
-    let sent = writer.lock().map_err(|_| "Chrome connection busy".to_string()).and_then(|mut ws| {
-        ws.send(Message::Text(command.to_string().into())).map_err(|e| format!("Could not reach Chrome: {e}"))
-    });
-    if let Err(e) = sent {
-        if let Ok(mut waiting) = pending().lock() {
-            waiting.remove(&request);
+    std::thread::spawn(move || {
+        let sent = writer.lock().map_err(|_| "Chrome connection busy".to_string()).and_then(|mut ws| {
+            ws.send(Message::Text(command.to_string().into())).map_err(|e| format!("Could not reach Chrome: {e}"))
+        });
+        if let Err(e) = sent {
+            // Nothing reached Chrome, so this failure is definite.
+            let lost = pending().lock().ok().and_then(|mut p| p.remove(&request));
+            if let Some(w) = lost {
+                let _ = w.reply.send(Err(e));
+            }
         }
-        return Err(e);
-    }
+    });
     Ok(rx)
 }
 
@@ -754,7 +1025,12 @@ pub fn close_tab(dir: &str, tab_id: &str) -> Result<std::sync::mpsc::Receiver<An
 /// Only for background threads.
 fn call(dir: &str, command_json: serde_json::Value) -> Answer {
     let rx = command(dir, command_json)?;
-    rx.recv_timeout(COMMAND_DEADLINE).unwrap_or_else(|_| Err("Chrome did not answer".into()))
+    rx.recv_timeout(COMMAND_DEADLINE).unwrap_or_else(|_| Err(NO_ANSWER_LATE.into()))
+}
+
+/// An error fit for the log: Chrome's own messages can quote a page address.
+fn loggable(error: &str) -> &str {
+    if error.contains("://") || error.contains('@') { "an error naming a page (hidden)" } else { error }
 }
 
 /// What the YouTube shortcut and rows ask for.
@@ -767,10 +1043,10 @@ pub enum Playback {
 }
 
 /// Pause or resume YouTube across profiles, on a thread of its own; the
-/// answer, a sentence for the log or a row, arrives on the channel. One at a
-/// time: a press while one runs is refused.
+/// answer, a sentence for a row, arrives on the channel. One at a time: a
+/// press while one runs is refused. When a profile could not say whether it
+/// plays, nothing is resumed, so two videos never play at once.
 pub fn playback(what: Playback, tab: Option<(String, String)>) -> std::sync::mpsc::Receiver<Result<String, String>> {
-    use std::sync::atomic::{AtomicBool, Ordering};
     static BUSY: AtomicBool = AtomicBool::new(false);
     static LAST: Mutex<Option<String>> = Mutex::new(None);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -781,12 +1057,18 @@ pub fn playback(what: Playback, tab: Option<(String, String)>) -> std::sync::mps
     std::thread::spawn(move || {
         let snap = snapshot();
         let name = |dir: &str| snap.profiles.iter().find(|p| p.dir == dir).map_or(dir.to_string(), |p| p.name.clone());
+        // Profile folders and counts only: names and errors can be personal.
+        let mut log: Vec<String> = Vec::new();
         let answer = (|| {
             // One tab, from its row's actions.
             if let Some((dir, id)) = &tab {
                 let tab_id: i64 = id.parse().map_err(|_| "Invalid tab".to_string())?;
                 let kind = if what == Playback::Resume { "resume" } else { "pause" };
-                call(dir, serde_json::json!({"type": kind, "tabId": tab_id}))?;
+                if let Err(e) = call(dir, serde_json::json!({"type": kind, "tabId": tab_id})) {
+                    log.push(format!("{dir}: {}", loggable(&e)));
+                    return Err(e);
+                }
+                log.push(format!("{dir}: {kind} one tab"));
                 if kind == "pause" {
                     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
                 }
@@ -797,26 +1079,34 @@ pub fn playback(what: Playback, tab: Option<(String, String)>) -> std::sync::mps
                 return Err("No Chrome profile is connected".to_string());
             }
             dirs.sort();
-            let mut failures = Vec::new();
             if what != Playback::Resume {
                 let mut paused = 0;
+                let mut failures = Vec::new();
                 for dir in &dirs {
                     match call(dir, serde_json::json!({"type": "pause"})) {
                         Ok(data) => {
                             let n = data.get("paused").and_then(|v| v.as_u64()).unwrap_or(0);
                             if n > 0 {
                                 paused += n;
+                                log.push(format!("{dir}: paused {n}"));
                                 *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
                             }
                         }
-                        Err(e) => failures.push(format!("{}: {e}", name(dir))),
+                        Err(e) => {
+                            log.push(format!("{dir}: {}", loggable(&e)));
+                            failures.push(format!("{}: {e}", name(dir)));
+                        }
                     }
                 }
                 if paused > 0 {
                     return Ok(format!("Paused {paused} YouTube video{}", if paused == 1 { "" } else { "s" }));
                 }
+                if !failures.is_empty() {
+                    // Something may still play there: resuming could start a second video.
+                    return Err(failures.join("; "));
+                }
                 if what == Playback::Pause {
-                    return if failures.is_empty() { Ok("Nothing was playing".into()) } else { Err(failures.join("; ")) };
+                    return Ok("Nothing was playing".into());
                 }
             }
             // Resume where it was paused last, then anywhere.
@@ -827,76 +1117,78 @@ pub fn playback(what: Playback, tab: Option<(String, String)>) -> std::sync::mps
             for dir in &order {
                 match call(dir, serde_json::json!({"type": "resume"})) {
                     Ok(_) => {
+                        log.push(format!("{dir}: resumed"));
                         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
                         return Ok(format!("Playing YouTube in {}", name(dir)));
                     }
-                    Err(e) => reason = e,
+                    Err(e) => {
+                        log.push(format!("{dir}: {}", loggable(&e)));
+                        if uncertain(&e) {
+                            // It may have started: trying the next profile could play two.
+                            return Err(e);
+                        }
+                        reason = e;
+                    }
                 }
             }
             Err(reason)
         })();
         BUSY.store(false, Ordering::Release);
-        match &answer {
-            Ok(said) => eprintln!("[rs] chrome playback: {said}"),
-            Err(e) => eprintln!("[rs] chrome playback failed: {e}"),
-        }
+        let outcome = if answer.is_ok() { "done" } else { "failed" };
+        eprintln!("[rs] chrome playback {outcome}: {}", if log.is_empty() { "nothing to do".to_string() } else { log.join("; ") });
         let _ = tx.send(answer);
     });
     rx
 }
 
-/// How an address is opened in a profile.
-pub enum Opened {
-    /// Through that profile's extension; the answer comes on the channel.
-    Waiting(std::sync::mpsc::Receiver<Answer>),
-    /// Chrome was started with the address; there is no answer to wait for.
-    Launched,
-}
-
 /// Open `url` (http or https only) in a new tab of profile `dir`. Uses the
-/// profile's extension when it is connected, else starts Chrome in that
-/// profile with the address.
-pub fn open_in_profile(dir: &str, url: &str) -> Result<Opened, String> {
+/// profile's extension when it is connected and current, else starts Chrome
+/// in that profile with the address. Either way the answer arrives on the
+/// channel: the extension's, or whether `open` succeeded.
+pub fn open_in_profile(dir: &str, url: &str) -> Result<std::sync::mpsc::Receiver<Answer>, String> {
     if launcher_core::browser::website_url(url).as_deref() != Some(url) {
         return Err("Only http and https addresses open in Chrome".into());
     }
-    let known = state().lock().map(|s| s.profiles.iter().any(|p| p.dir == dir)).unwrap_or(false);
-    if !known || !valid_dir(dir) {
+    let known = snapshot().profiles.iter().any(|p| p.dir == dir);
+    if !known || !valid_dir(dir) || !chrome_root().join(dir).is_dir() {
         return Err(format!("Chrome profile {dir} is not available"));
     }
     if let Ok(rx) = command(dir, serde_json::json!({"type": "open", "url": url})) {
-        return Ok(Opened::Waiting(rx));
+        return Ok(rx);
     }
     // `-n` hands the arguments to the running Chrome, or starts it.
-    std::process::Command::new("/usr/bin/open")
+    let mut child = std::process::Command::new("/usr/bin/open")
         .args(["-na", "Google Chrome", "--args"])
         .arg(format!("--profile-directory={dir}"))
         .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("Could not start Chrome: {e}"))?;
-    Ok(Opened::Launched)
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let answer = match child.wait() {
+            Ok(status) if status.success() => Ok(serde_json::Value::Null),
+            Ok(_) => Err("Google Chrome could not be started".to_string()),
+            Err(e) => Err(format!("Could not start Chrome: {e}")),
+        };
+        let _ = tx.send(answer);
+    });
+    Ok(rx)
 }
 
 /// The profile new addresses open in: `wanted` if Chrome has it, else
-/// `Default`, else the first profile.
+/// `Default`, else the first profile. Reads the snapshot, never the state.
 pub fn default_profile(wanted: &str) -> Option<String> {
-    let s = state().lock().ok()?;
-    let has = |dir: &str| s.profiles.iter().any(|p| p.dir == dir);
+    let snap = snapshot();
+    let has = |dir: &str| snap.profiles.iter().any(|p| p.dir == dir);
     if has(wanted) {
         return Some(wanted.to_string());
     }
     if has("Default") {
         return Some("Default".into());
     }
-    s.profiles.first().map(|p| p.dir.clone())
-}
-
-static LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether the index is running (the plugin was on at start). Asked on
-/// every keystroke, so it never waits on the state lock.
-pub fn running() -> bool {
-    LISTENING.load(std::sync::atomic::Ordering::Relaxed)
+    snap.profiles.iter().map(|p| p.dir.clone()).min()
 }
 
 // ------------------------------------------------------------ diagnostics
@@ -954,19 +1246,29 @@ mod tests {
     }
 
     #[test]
-    fn token_names_the_profile_holding_it() {
+    fn tokens_are_found_only_in_their_profile() {
         let root = std::env::temp_dir().join(format!("rs-token-test-{}", std::process::id()));
         let ext = "fdaphhjceobnkommiplkcehgfpdkamic";
         for dir in ["Default", "Profile 2"] {
             std::fs::create_dir_all(root.join(dir).join("Local Extension Settings").join(ext)).unwrap();
         }
-        let token = "rstok-0123456789abcdef";
-        std::fs::write(root.join("Profile 2/Local Extension Settings").join(ext).join("000003.log"), format!("..\"{token}\"..")).unwrap();
-        let list = [profile("Default", ""), profile("Profile 2", "")];
-        assert_eq!(dir_for_token(&root, &list, ext, token).as_deref(), Some("Profile 2"));
-        assert_eq!(dir_for_token(&root, &list, ext, "short"), None);
-        assert_eq!(dir_for_token(&root, &list, "../evil", token), None);
+        let token = "rstok-0f8fad5b-d9cb-469f-a165-70867728950e";
+        let folder = root.join("Profile 2/Local Extension Settings").join(ext);
+        std::fs::write(folder.join("000003.log"), format!("..\"{token}\"..{token}..rstok-short..")).unwrap();
+        std::fs::write(folder.join("LOCK"), token).unwrap();
+        assert_eq!(tokens_in(&root, "Profile 2", ext), vec![token.to_string()]);
+        assert!(tokens_in(&root, "Default", ext).is_empty());
+        assert!(tokens_in(&root, "Profile 2", "../evil").is_empty());
+        assert!(tokens_in(&root, "..", ext).is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hmac_matches_the_standard() {
+        // RFC 4231 test case 2, as WebCrypto computes it in the extension.
+        assert_eq!(hmac_hex("Jefe", "what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+        assert_eq!(random_hex(16).len(), 32);
+        assert_ne!(random_hex(16), random_hex(16));
     }
 
     #[test]

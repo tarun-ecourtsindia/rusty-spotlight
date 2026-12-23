@@ -4,11 +4,16 @@
 // this extension. Plain MV3, no build.
 
 const ADDRESS = 'ws://127.0.0.1:47321/chrome';
+const RETRY = 3000;
 let socket;
 let timer;
+// Set once both sides proved themselves on the current socket.
+let trusted = false;
+let retry = RETRY;
 
 // A random token kept in this profile's extension storage. Rusty finds it in
-// the profile's LevelDB files to learn which profile this is.
+// the profile's LevelDB files, which tells it which profile this is, and
+// both sides prove they know it before any tab or command moves.
 const token = chrome.storage.local.get('rustyToken').then(async stored => {
   if (stored.rustyToken) return stored.rustyToken;
   const value = 'rstok-' + crypto.randomUUID();
@@ -16,8 +21,16 @@ const token = chrome.storage.local.get('rustyToken').then(async stored => {
   return value;
 });
 
+const hex = bytes => [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2, '0')).join('');
+
+async function hmac(key, message) {
+  const encode = text => new TextEncoder().encode(text);
+  const secret = await crypto.subtle.importKey('raw', encode(key), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+  return hex(await crypto.subtle.sign('HMAC', secret, encode(message)));
+}
+
 async function sendTabs() {
-  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  if (!socket || socket.readyState !== WebSocket.OPEN || !trusted) return;
   const tabs = await chrome.tabs.query({windowType: 'normal'});
   const list = tabs
     .filter(tab => tab.id !== undefined && !tab.incognito)
@@ -40,8 +53,8 @@ function safeAddress(text) {
 // Runs inside a YouTube page, serialised by Chrome: keep it self-contained.
 async function controlYouTubeVideo(action) {
   const video = document.querySelector('video');
+  if (action === 'getState') return {success: true, isPlaying: !!video && !video.paused && !video.ended};
   if (!video) return {success: false, error: 'No video found in this YouTube tab'};
-  if (action === 'getState') return {success: true, isPlaying: !video.paused && !video.ended};
   if (action === 'pause') video.pause();
   else {
     try { await video.play(); } catch (error) { return {success: false, error: String(error?.message || error)}; }
@@ -52,7 +65,8 @@ async function controlYouTubeVideo(action) {
 let lastPlayed;
 
 async function youtubeTabs() {
-  return (await chrome.tabs.query({url: '*://*.youtube.com/*'})).filter(tab => !tab.incognito && tab.id !== undefined);
+  // A discarded tab is not playing and cannot run a script.
+  return (await chrome.tabs.query({url: '*://*.youtube.com/*'})).filter(tab => !tab.incognito && !tab.discarded && tab.id !== undefined);
 }
 
 async function video(tabId, action) {
@@ -62,13 +76,15 @@ async function video(tabId, action) {
   return reply;
 }
 
-// Pause every playing video in this profile (or only `tabId`); answers how many.
+// Pause every playing video in this profile (or only `tabId`); answers how
+// many. A tab that cannot be inspected fails the whole command: it may be
+// playing, and Rusty must not then start another video.
 async function pause(tabId) {
   const tabs = (await youtubeTabs()).filter(tab => tabId === undefined || tab.id === tabId);
   let paused = 0;
   for (const tab of tabs) {
-    const state = await video(tab.id, 'getState').catch(() => null);
-    if (state?.isPlaying) {
+    const state = await video(tab.id, 'getState');
+    if (state.isPlaying) {
       await video(tab.id, 'pause');
       lastPlayed = tab.id;
       paused++;
@@ -107,7 +123,9 @@ async function perform(message) {
     const tab = await chrome.tabs.get(message.tabId);
     if (tab.incognito) throw new Error('Private tabs are not used');
     await chrome.tabs.update(tab.id, {active: true});
-    await chrome.windows.update(tab.windowId, {focused: true});
+    // The tab is switched; a window that will not take focus (full screen,
+    // another Space) is not a failure.
+    await chrome.windows.update(tab.windowId, {focused: true}).catch(() => {});
     return {};
   }
   if (!safeAddress(message.url)) throw new Error('Only http and https addresses open');
@@ -115,7 +133,7 @@ async function perform(message) {
   const target = windows.find(w => w.focused && !w.incognito) || windows.find(w => !w.incognito);
   if (target) {
     await chrome.tabs.create({windowId: target.id, url: message.url, active: true});
-    await chrome.windows.update(target.id, {focused: true});
+    await chrome.windows.update(target.id, {focused: true}).catch(() => {});
   } else {
     await chrome.windows.create({url: message.url, focused: true});
   }
@@ -126,14 +144,32 @@ function connect() {
   if (socket && socket.readyState <= WebSocket.OPEN) return;
   const current = new WebSocket(ADDRESS);
   socket = current;
-  current.onopen = async () => {
-    const info = await chrome.identity.getProfileUserInfo({accountStatus: 'ANY'}).catch(() => ({}));
-    current.send(JSON.stringify({type: 'hello', version: 1, extension_version: chrome.runtime.getManifest().version,
-      email: info.email || '', token: await token}));
-    await sendTabs();
+  trusted = false;
+  let proven = false; // this socket's own handshake
+  const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
+  current.onopen = () => {
+    current.send(JSON.stringify({type: 'hello', version: 2, extension_version: chrome.runtime.getManifest().version, nonce}));
   };
-  current.onmessage = event => {
-    const message = JSON.parse(event.data);
+  current.onmessage = async event => {
+    let message;
+    try { message = JSON.parse(event.data); } catch { return; }
+    if (!proven) {
+      // Rusty proves it read this profile's token; anything else is ignored.
+      if (message.type !== 'prove' || typeof message.nonce !== 'string' || message.nonce.length < 16 || !Array.isArray(message.proofs)) return;
+      const secret = await token;
+      if (!message.proofs.includes(await hmac(secret, 'rusty:' + nonce))) {
+        retry = Math.min(retry * 2, 60000); // not Rusty, or it cannot read Chrome's files yet
+        current.close();
+        return;
+      }
+      const info = await chrome.identity.getProfileUserInfo({accountStatus: 'ANY'}).catch(() => ({}));
+      current.send(JSON.stringify({type: 'identify', proof: await hmac(secret, 'ext:' + message.nonce), email: info.email || ''}));
+      proven = true;
+      trusted = socket === current;
+      retry = RETRY;
+      await sendTabs();
+      return;
+    }
     if (message.type === 'ping') current.send('{"type":"pong"}');
     else if (message.type === 'reload') chrome.runtime.reload();
     else if (['activate', 'open', 'close', 'pause', 'resume'].includes(message.type)) {
@@ -143,9 +179,12 @@ function connect() {
     }
   };
   current.onclose = () => {
-    if (socket === current) socket = undefined;
+    if (socket === current) {
+      socket = undefined;
+      trusted = false;
+    }
     // Rusty restarting: try again soon. The alarm covers longer outages.
-    setTimeout(connect, 3000);
+    setTimeout(connect, retry);
   };
 }
 

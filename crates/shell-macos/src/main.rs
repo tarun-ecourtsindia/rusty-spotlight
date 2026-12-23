@@ -306,17 +306,9 @@ fn main() {
     });
     let _wake_timer = unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.25, true, &block) };
 
-    if plugins::is_on(&config, "chrome") {
-        let port = config.option("chrome", "port").and_then(|v| v.as_integer()).and_then(|p| u16::try_from(p).ok()).unwrap_or(browser::DEFAULT_PORT);
-        let mut allowed: Vec<String> = config
-            .option("chrome", "extension_ids")
-            .and_then(|v| v.as_array())
-            .map(|list| list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
-        if allowed.is_empty() {
-            allowed.push(browser::SPIKE_EXTENSION_ID.to_string());
-        }
-        browser::start(port, allowed);
+    // Usually already started by the controller's plugin sync; harmless twice.
+    browser::sync(&config);
+    if browser::running() {
         // Shortcuts were set before the index ran; the YouTube one needs it.
         if let Err(e) = hotkey::set_playback(&config.playback_hotkey()) {
             eprintln!("[rs] {e}");

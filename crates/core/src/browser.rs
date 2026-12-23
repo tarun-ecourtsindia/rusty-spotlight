@@ -90,6 +90,21 @@ pub fn learn_key(profile: &str, url: &str) -> String {
     format!("chrome:{hash:016x}")
 }
 
+/// The key a folded Chrome query is learned under: a hash, so what was typed
+/// is not written to disk either. Empty below two characters, which say too
+/// little to learn from.
+pub fn query_key(folded: &str) -> String {
+    if folded.chars().count() < 2 {
+        return String::new();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a 64
+    for byte in folded.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("chq:{hash:016x}")
+}
+
 // ------------------------------------------------------------ addresses
 
 /// The address to open for typed text, or `None` if it is not a safe
@@ -330,7 +345,8 @@ fn typo_match(q: &str, entry: &Entry) -> bool {
 pub fn search(query: &str, entries: &[Entry], profiles: &[Profile], usage: &Usage, now: f64, options: &SearchOptions) -> Vec<Hit> {
     let q = fold(query);
     let in_scope = |e: &Entry| options.scope.is_none_or(|dir| e.profile == dir);
-    let weight = |e: &Entry| usage.weight(&q, &e.learn_key(), now);
+    let asked = query_key(&q);
+    let weight = |e: &Entry| usage.weight(&asked, &e.learn_key(), now);
     let mut hits: Vec<Hit> = Vec::new();
     for (index, entry) in entries.iter().enumerate().filter(|(_, e)| in_scope(e)) {
         let band = if q.is_empty() { Some(Band::Exact) } else { classify(&q, entry) };
@@ -461,7 +477,7 @@ mod tests {
         let mut usage = Usage::default();
         let home_bookmark = list.iter().find(|e| e.profile == "home" && e.kind == EntryKind::Bookmark).unwrap();
         for _ in 0..20 {
-            usage.record("gmail", &home_bookmark.learn_key(), 0.0);
+            usage.record(&query_key("gmail"), &home_bookmark.learn_key(), 0.0);
         }
         let hits = search("gmail", &list, &profiles(), &usage, 0.0, &all(10));
         assert_eq!(list[hits[0].index].learn_key(), home_bookmark.learn_key(), "an often-picked bookmark leads its band");
@@ -472,11 +488,20 @@ mod tests {
         ];
         let mut usage = Usage::default();
         for _ in 0..50 {
-            usage.record("rust", &list[1].learn_key(), 0.0);
+            usage.record(&query_key("rust"), &list[1].learn_key(), 0.0);
         }
         let hits = search("rust", &list, &profiles(), &usage, 0.0, &all(10));
         assert_eq!((hits[0].band, hits[1].band), (Band::Prefix, Band::Substring));
         assert_eq!(hits[0].index, 0);
+    }
+
+    #[test]
+    fn query_keys_hide_what_was_typed() {
+        let key = query_key("admin@ecourts");
+        assert!(key.starts_with("chq:") && !key.contains("admin"));
+        assert_eq!(key, query_key("admin@ecourts"));
+        assert_ne!(key, query_key("admin@ecourtz"));
+        assert_eq!(query_key("g"), "", "one letter is not learned");
     }
 
     #[test]

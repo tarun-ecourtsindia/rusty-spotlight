@@ -19,6 +19,7 @@ pub fn load() -> Usage {
     };
     // Lines: `i <id> <c> <last>` or `p <query> <id> <c> <last>`, tab-separated.
     // A malformed line is skipped; the rest of the file still loads.
+    let mut dropped = false;
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         match f.as_slice() {
@@ -27,6 +28,9 @@ pub fn load() -> Usage {
                     usage.items.insert(id.to_string(), Count { c, last });
                 }
             }
+            // Chrome pairs hold a hash of what was typed; an older build
+            // wrote the text itself, which is dropped here and from the file.
+            ["p", q, id, ..] if id.starts_with("chrome:") && !q.starts_with("chq:") => dropped = true,
             ["p", q, id, c, last] => {
                 if let (Ok(c), Ok(last)) = (c.parse(), last.parse()) {
                     usage.pairs.insert((q.to_string(), id.to_string()), Count { c, last });
@@ -34,6 +38,9 @@ pub fn load() -> Usage {
             }
             _ => {}
         }
+    }
+    if dropped {
+        let _ = save(&usage);
     }
     usage
 }

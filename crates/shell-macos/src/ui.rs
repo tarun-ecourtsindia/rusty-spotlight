@@ -353,7 +353,8 @@ enum Kind {
     Action { act: Act, symbol: &'static str },
     /// An open Chrome tab (`tab` is its id) or a bookmark-bar link (`tab` is
     /// `None`) in profile `profile`. `learn` is its hashed usage key and
-    /// `asked` the folded query without `@profile`, both for learning.
+    /// `asked` a hash of the folded query without `@profile`
+    /// ([`launcher_core::browser::query_key`]), both for learning.
     Chrome { profile: String, tab: Option<String>, url: String, learn: String, asked: String },
 }
 
@@ -1632,6 +1633,7 @@ impl Controller {
                 eprintln!("[rs] {error}");
             }
         }
+        crate::browser::sync(&s.config.borrow());
         let playback = if self.chrome_running() { s.config.borrow().playback_hotkey() } else { String::new() };
         if let Err(error) = crate::hotkey::set_playback(&playback) {
             eprintln!("[rs] {error}");
@@ -1669,6 +1671,27 @@ impl Controller {
         Some(Row { id: answer.id, title: answer.title, subtitle: answer.subtitle, kind })
     }
 
+    /// [`Self::special_row`], with `@profile` honoured: "@work github.com"
+    /// opens the address in that Chrome profile, not the default one.
+    fn scoped_special_row(&self, query: &str) -> Option<Row> {
+        if query.contains('@') && self.chrome_running() {
+            let snap = crate::browser::snapshot();
+            if let Ok((cleaned, Some(dir))) = launcher_core::browser::parse_scope(query, &snap.core_profiles()) {
+                let Row { id, title, subtitle, kind } = self.special_row(&cleaned)?;
+                let kind = match kind {
+                    Kind::Link { url } if launcher_core::browser::website_url(&url).as_deref() == Some(url.as_str()) => {
+                        Kind::Chrome { profile: dir.clone(), tab: None, url, learn: String::new(), asked: String::new() }
+                    }
+                    other => return Some(Row { id, title, subtitle, kind: other }),
+                };
+                let place = profile_label(&snap, &dir);
+                let subtitle = Some(subtitle.map_or_else(|| format!("In {place}"), |sub| format!("{sub} · in {place}")));
+                return Some(Row { id, title, subtitle, kind });
+            }
+        }
+        self.special_row(query)
+    }
+
     /// Rank for the current query and show the result. After this returns,
     /// `rows` and `selected` describe exactly what is on screen.
     fn present(&self) {
@@ -1684,21 +1707,30 @@ impl Controller {
         if abandoned {
             self.cancel_ask();
         }
-        let kept = if reset {
-            None
+        let (kept, kept_tab) = if reset {
+            (None, false)
         } else {
             let selected = s.selected.get();
-            s.rows.borrow().get(selected).map(|row| (selected, row.id.clone()))
+            let rows = s.rows.borrow();
+            let row = rows.get(selected);
+            let tab = row.is_some_and(|row| matches!(row.kind, Kind::Chrome { tab: Some(_), .. }) || row.id == CLOSED_TAB);
+            (row.map(|row| (selected, row.id.clone())), tab)
         };
-        let rows = self.rows_for(&query);
-        let len = rows.len();
+        let mut rows = self.rows_for(&query);
+        let selected = match kept.as_ref() {
+            None => 0,
+            Some((_, id)) if let Some(index) = rows.iter().position(|row| row.id == *id) => index,
+            // The selected tab closed: Return must not land on whatever
+            // moved up into its place, so a marker holds it.
+            Some((previous, _)) if kept_tab => {
+                let at = (*previous).min(rows.len());
+                rows.insert(at, hint(CLOSED_TAB, "That tab was closed"));
+                at
+            }
+            Some((previous, _)) => (*previous).min(rows.len().saturating_sub(1)),
+        };
         *s.rows.borrow_mut() = rows;
-        if let Some((previous, id)) = kept.as_ref() {
-            let index = s.rows.borrow().iter().position(|row| row.id == *id).unwrap_or(*previous);
-            s.selected.set(if len == 0 { 0 } else { index.min(len - 1) });
-        } else {
-            s.selected.set(0);
-        }
+        s.selected.set(selected);
         self.after_rows(kept.as_ref());
     }
 
@@ -1733,10 +1765,10 @@ impl Controller {
             self.script_rows(filter)
         } else if let Some(term) = brew_term {
             self.cancel_files();
-            self.brew_rows(&term)
+            if describing() { vec![hint("describe:brew", "Homebrew rows are not listed by --rows")] } else { self.brew_rows(&term) }
         } else if clips && (mode == Some(Mode::Clipboard) || (mode.is_none() && clipboard::keyword_filter(&query).is_some())) {
             self.cancel_files();
-            self.clipboard_rows(&query)
+            if describing() { vec![hint("describe:clipboard", "Clipboard history is not listed by --rows")] } else { self.clipboard_rows(&query) }
         } else if search_files {
             if mode == Some(Mode::Files) {
                 // Opened by the files shortcut: everything typed is the name.
@@ -1762,7 +1794,7 @@ impl Controller {
         let kept_status = kept.is_some_and(|(_, id)| id == "brew:job" || id == "brew:done");
         if !kept_status {
             let rows = s.rows.borrow();
-            let is_banner = |r: &Row| matches!(r.kind, Kind::Hint | Kind::BrewJob | Kind::BrewDone { .. });
+            let is_banner = |r: &Row| r.id != CLOSED_TAB && matches!(r.kind, Kind::Hint | Kind::BrewJob | Kind::BrewDone { .. });
             if rows.get(s.selected.get()).is_some_and(is_banner) {
                 if let Some(first) = rows.iter().position(|r| !is_banner(r)) {
                     s.selected.set(first);
@@ -1775,7 +1807,7 @@ impl Controller {
 
     fn app_rows(&self, query: &str) -> Vec<Row> {
         let s = self.ivars();
-        let special = if query.trim().is_empty() { None } else { self.special_row(query) };
+        let special = if query.trim().is_empty() { None } else { self.scoped_special_row(query) };
         let mut rows: Vec<Row> = {
             let items = s.items.borrow();
             let usage = s.usage.borrow();
@@ -1859,7 +1891,7 @@ impl Controller {
         }
         // The special row leads unless an app is named exactly (FR-22).
         if let Some(special) = special {
-            let exact = rows.first().is_some_and(|r| fold(&r.title) == fold(query));
+            let exact = rows.first().is_some_and(|r| matches!(r.kind, Kind::App { .. }) && fold(&r.title) == fold(query));
             rows.insert(if exact { 1 } else { 0 }, special);
         }
         let trimmed = query.trim();
@@ -1915,7 +1947,7 @@ impl Controller {
     fn with_card(&self, mut rows: Vec<Row>) -> Vec<Row> {
         let Some(Kind::Script { saved, .. }) = rows.first().map(|row| row.kind.clone()) else { return rows };
         let Some(url) = saved.card.clone() else { return rows };
-        if cards::want(&url) {
+        if !describing() && cards::want(&url) {
             let s = self.ivars();
             if s.card_timer.borrow().is_none() {
                 let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(0.15, self, sel!(cardTick:), None, true) };
@@ -3245,8 +3277,9 @@ impl Controller {
             .filter(|hit| loose_ok || matches!(hit.band, Band::Exact | Band::Prefix))
             .map(|hit| {
                 let place = match hit.band {
-                    Band::Exact => 5,
-                    Band::Prefix => 25,
+                    // Two letters naming a page exactly still says little.
+                    Band::Exact if loose_ok => 5,
+                    Band::Exact | Band::Prefix => 25,
                     Band::Substring => 35,
                     Band::Typo => 55,
                 };
@@ -3265,7 +3298,7 @@ impl Controller {
     fn chrome_mode_rows(&self, query: &str) -> Vec<Row> {
         use launcher_core::browser::{EntryKind, ScopeError, SearchOptions, parse_scope, search};
         if !self.chrome_running() {
-            return vec![hint("chrome:off", "Chrome tabs are off: turn on the Chrome plugin in Settings, then restart")];
+            return vec![hint("chrome:off", "Chrome tabs are off: turn on the Chrome plugin in Settings")];
         }
         let snap = crate::browser::snapshot();
         let profiles = snap.core_profiles();
@@ -3304,8 +3337,7 @@ impl Controller {
             Some(dir) => dir.to_string(),
             None => self.default_chrome_profile()?,
         };
-        let snap = crate::browser::snapshot();
-        let profile = snap.profiles.iter().find(|p| p.dir == dir).map_or(dir.clone(), |p| p.name.clone());
+        let profile = profile_label(&crate::browser::snapshot(), &dir);
         Some(Row {
             id: "chrome:google".into(),
             title: format!("Search Google for “{text}”"),
@@ -3381,11 +3413,7 @@ impl Controller {
             return;
         }
         match crate::browser::open_in_profile(dir, url) {
-            Ok(crate::browser::Opened::Waiting(rx)) => self.wait_for_chrome(rx, None, learn, false),
-            Ok(crate::browser::Opened::Launched) => {
-                self.learn_chrome(learn);
-                self.dismiss();
-            }
+            Ok(rx) => self.wait_for_chrome(rx, None, learn, false),
             Err(e) => self.show_chrome_error(&e),
         }
     }
@@ -3422,13 +3450,18 @@ impl Controller {
     /// changed and the panel shows Chrome rows.
     pub fn chrome_refresh(&self) {
         thread_local!(static SEEN: Cell<u64> = const { Cell::new(0) });
+        let s = self.ivars();
+        // An action list or a pending switch must not be replaced; the change
+        // stays unseen, so the list catches up once they end.
+        if s.actions.borrow().is_some() || s.chrome_wait.borrow().is_some() {
+            return;
+        }
         let revision = crate::browser::revision();
         if SEEN.replace(revision) == revision {
             return;
         }
-        let s = self.ivars();
         let showing = s.mode.get() == Some(Mode::Chrome) || s.rows.borrow().iter().any(is_chrome);
-        if s.panel.isVisible() && showing && s.actions.borrow().is_none() && s.chrome_wait.borrow().is_none() {
+        if s.panel.isVisible() && showing {
             self.present_inner(false);
         }
     }
@@ -3442,9 +3475,11 @@ impl Controller {
             None => (None, line),
         };
         let saved = s.mode.replace(mode);
+        DESCRIBING.set(true);
         let started = std::time::Instant::now();
         let rows = self.rows_for(query);
         let micros = started.elapsed().as_secs_f64() * 1e6;
+        DESCRIBING.set(false);
         s.mode.set(saved);
         let mut out = String::new();
         for row in &rows {
@@ -3517,8 +3552,8 @@ impl Controller {
                 match wait.rx.try_recv() {
                     Ok(answer) => Some(answer),
                     Err(std::sync::mpsc::TryRecvError::Empty) if std::time::Instant::now() < wait.deadline => return,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => Some(Err("Chrome did not answer".into())),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("Chrome disconnected".into())),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => Some(Err("No answer from Chrome in time".into())),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("No answer from Chrome: the connection closed".into())),
                 }
             }
         };
@@ -3535,7 +3570,9 @@ impl Controller {
                 self.dismiss();
                 switch_to_running_app(crate::browser::CHROME_APP);
             }
-            Some(Err(e)) => match fallback {
+            // Only a definite failure falls back: without an answer the tab
+            // may have opened, and a second copy elsewhere would be worse.
+            Some(Err(e)) => match fallback.filter(|_| !crate::browser::uncertain(&e)) {
                 Some(url) => {
                     eprintln!("[rs] chrome: {e}; opening in the default browser");
                     self.dismiss();
@@ -3599,6 +3636,9 @@ impl Controller {
     }
 
     fn want_files(&self, term: &str, folders_only: bool) {
+        if describing() {
+            return;
+        }
         let key = files::cache_key(term, folders_only);
         let s = self.ivars();
         let same = s.file_want.borrow().as_ref().is_some_and(|want| want.key == key);
@@ -3628,6 +3668,9 @@ impl Controller {
     }
 
     fn cancel_files(&self) {
+        if describing() {
+            return;
+        }
         let s = self.ivars();
         s.file_want.borrow_mut().take();
         s.file_run.borrow_mut().take();
@@ -4397,12 +4440,8 @@ impl Controller {
                         return;
                     }
                     match crate::browser::open_in_profile(&dir, url) {
-                        Ok(crate::browser::Opened::Waiting(rx)) => return self.wait_for_chrome(rx, Some(url.clone()), None, false),
-                        Ok(crate::browser::Opened::Launched) => {
-                            self.dismiss();
-                            return;
-                        }
-                        Err(e) => eprintln!("[rs] chrome: {e}"),
+                        Ok(rx) => return self.wait_for_chrome(rx, Some(url.clone()), None, false),
+                        Err(e) => eprintln!("[rs] chrome: {e}; opening in the default browser"),
                     }
                 }
                 self.dismiss();
@@ -4415,15 +4454,11 @@ impl Controller {
                 }
                 let learned = (!learn.is_empty()).then(|| (asked.clone(), learn.clone()));
                 let sent = match tab {
-                    Some(tab) => crate::browser::activate_tab(profile, tab).map(crate::browser::Opened::Waiting),
+                    Some(tab) => crate::browser::activate_tab(profile, tab),
                     None => crate::browser::open_in_profile(profile, url),
                 };
                 match sent {
-                    Ok(crate::browser::Opened::Waiting(rx)) => self.wait_for_chrome(rx, None, learned, false),
-                    Ok(crate::browser::Opened::Launched) => {
-                        self.learn_chrome(learned);
-                        self.dismiss();
-                    }
+                    Ok(rx) => self.wait_for_chrome(rx, None, learned, false),
                     Err(e) => self.show_chrome_error(&e),
                 }
                 return;
@@ -5417,7 +5452,7 @@ fn within_budget(mut rows: Vec<Row>) -> Vec<Row> {
 /// matched, for learning.
 fn chrome_row(snap: &crate::browser::Snapshot, e: &launcher_core::browser::Entry, asked: &str) -> Row {
     use launcher_core::browser::{EntryKind, host_of};
-    let profile = snap.profiles.iter().find(|p| p.dir == e.profile).map_or(e.profile.as_str(), |p| p.name.as_str());
+    let profile = profile_label(snap, &e.profile);
     let host = host_of(&e.url).unwrap_or_default();
     let (what, prefix, tab) = match e.kind {
         EntryKind::Tab => ("Tab", "tab", Some(e.id.clone())),
@@ -5428,8 +5463,24 @@ fn chrome_row(snap: &crate::browser::Snapshot, e: &launcher_core::browser::Entry
         id: format!("{prefix}:{}:{}", e.profile, e.id),
         title,
         subtitle: Some(format!("{what} · {profile} · {host}")),
-        kind: Kind::Chrome { profile: e.profile.clone(), tab, url: e.url.clone(), learn: e.learn_key(), asked: asked.to_string() },
+        kind: Kind::Chrome { profile: e.profile.clone(), tab, url: e.url.clone(), learn: e.learn_key(), asked: launcher_core::browser::query_key(asked) },
     }
+}
+
+/// A profile's name, with its folder when another profile has the same name.
+fn profile_label(snap: &crate::browser::Snapshot, dir: &str) -> String {
+    let Some(profile) = snap.profiles.iter().find(|p| p.dir == dir) else { return dir.to_string() };
+    if snap.profiles.iter().filter(|p| p.name == profile.name).count() > 1 { format!("{} ({dir})", profile.name) } else { profile.name.clone() }
+}
+
+/// The id of the marker left where a selected tab was, once it closed.
+const CLOSED_TAB: &str = "chrome:closed";
+
+thread_local!(static DESCRIBING: Cell<bool> = const { Cell::new(false) });
+
+/// Whether rows are being listed for `--rows`: nothing may start or stop.
+fn describing() -> bool {
+    DESCRIBING.get()
 }
 
 fn is_chrome(row: &Row) -> bool {

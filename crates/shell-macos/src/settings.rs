@@ -721,7 +721,7 @@ const CHROME_HINT: &str = "Opens the panel on Chrome tabs and bookmarks only. No
 fn chrome_status_text() -> String {
     let snap = crate::browser::snapshot();
     if !crate::browser::running() {
-        return "Chrome tabs start with the app: turn the plugin on, then quit and reopen Rusty Spotlight.".into();
+        return "Chrome tabs are off: turn the plugin on.".into();
     }
     let mut lines: Vec<String> = snap
         .profiles
