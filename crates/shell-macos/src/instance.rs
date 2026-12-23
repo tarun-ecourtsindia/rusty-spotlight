@@ -70,44 +70,44 @@ pub fn listen(tx: Sender<crate::Wake>) {
     };
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     std::thread::spawn(move || {
+        // One thread per request: a client that stops reading cannot hold up "show".
         for stream in listener.incoming().flatten() {
-            let mut stream = stream;
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-            let mut line = String::new();
-            let _ = (&mut stream).take(4096).read_to_string(&mut line);
-            let line = line.trim_end();
-            if line == "show" {
-                if tx.send(crate::Wake::Show).is_err() {
-                    return;
-                }
-            } else if let Some(query) = line.strip_prefix("rows ").or((line == "rows").then_some("")) {
-                let (reply, answer) = std::sync::mpsc::channel();
-                if tx.send(crate::Wake::Rows(query.to_string(), reply)).is_err() {
-                    return;
-                }
-                if let Ok(text) = answer.recv_timeout(Duration::from_secs(3)) {
-                    let _ = stream.write_all(text.as_bytes());
-                }
-            } else if let Some(what) = line.strip_prefix("playback ") {
-                use crate::browser::Playback;
-                let what = match what.trim() {
-                    "pause" => Playback::Pause,
-                    "resume" | "play" => Playback::Resume,
-                    _ => Playback::Toggle,
-                };
-                let answer = crate::browser::playback(what, None);
-                // Up to a few seconds per profile: never in the way of "show".
-                std::thread::spawn(move || {
-                    let text = match answer.recv_timeout(Duration::from_secs(20)) {
-                        Ok(Ok(said)) => said,
-                        Ok(Err(e)) => format!("failed: {e}"),
-                        Err(_) => "no answer".into(),
-                    };
-                    let _ = stream.write_all(format!("{text}\n").as_bytes());
-                });
-            } else if let Some(query) = line.strip_prefix("tabs ").or((line == "tabs").then_some("")) {
-                let _ = stream.write_all(crate::browser::describe(query).as_bytes());
-            }
+            let tx = tx.clone();
+            std::thread::spawn(move || answer(stream, &tx));
         }
     });
+}
+
+fn answer(mut stream: UnixStream, tx: &Sender<crate::Wake>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut line = String::new();
+    let _ = (&mut stream).take(4096).read_to_string(&mut line);
+    let line = line.trim_end();
+    if line == "show" {
+        let _ = tx.send(crate::Wake::Show);
+    } else if let Some(query) = line.strip_prefix("rows ").or((line == "rows").then_some("")) {
+        let (reply, answer) = std::sync::mpsc::channel();
+        if tx.send(crate::Wake::Rows(query.to_string(), reply)).is_err() {
+            return;
+        }
+        if let Ok(text) = answer.recv_timeout(Duration::from_secs(3)) {
+            let _ = stream.write_all(text.as_bytes());
+        }
+    } else if let Some(what) = line.strip_prefix("playback ") {
+        use crate::browser::Playback;
+        let what = match what.trim() {
+            "pause" => Playback::Pause,
+            "resume" | "play" => Playback::Resume,
+            _ => Playback::Toggle,
+        };
+        let text = match crate::browser::playback(what, None).recv_timeout(Duration::from_secs(20)) {
+            Ok(Ok(said)) => said,
+            Ok(Err(e)) => format!("failed: {e}"),
+            Err(_) => "no answer".into(),
+        };
+        let _ = stream.write_all(format!("{text}\n").as_bytes());
+    } else if let Some(query) = line.strip_prefix("tabs ").or((line == "tabs").then_some("")) {
+        let _ = stream.write_all(crate::browser::describe(query).as_bytes());
+    }
 }
