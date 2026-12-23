@@ -349,8 +349,9 @@ enum Kind {
     /// An open Chrome tab (`tab` is its id) or a bookmark-bar link (`tab` is
     /// `None`) in profile `profile`. `learn` is its hashed usage key and
     /// `asked` the folded query without `@profile`, both for learning.
-    /// `exact`: an open tab named by the query; every one of those shows.
-    Chrome { profile: String, tab: Option<String>, url: String, learn: String, asked: String, exact: bool },
+    /// `pinned`: an open tab the query names or starts (an exact or prefix
+    /// match); every one of those shows.
+    Chrome { profile: String, tab: Option<String>, url: String, learn: String, asked: String, pinned: bool },
 }
 
 /// A Chrome command sent from Return, waiting for the extension's answer.
@@ -1821,8 +1822,8 @@ impl Controller {
             if let Some(hits) = s.file_cache.borrow().get(&key).filter(|hits| !hits.is_empty()).cloned() {
                 let files: Vec<Row> = hits.iter().take(3).map(file_row).collect();
                 let room = MAX_ROWS.saturating_sub(files.len());
-                // Files never push out a tab the query names exactly.
-                let pinned = rows.iter().rposition(is_exact_tab).map_or(0, |i| i + 1);
+                // Files never push out a tab the query names or starts.
+                let pinned = rows.iter().rposition(is_pinned_tab).map_or(0, |i| i + 1);
                 rows.truncate(room.max(pinned));
                 rows.extend(files);
             }
@@ -3159,8 +3160,8 @@ impl Controller {
     /// Open Chrome tabs and bookmark-bar links for `query`, with where each
     /// stands among apps and settings: an exact match just under an app
     /// named exactly, a prefix under app prefixes, and so on. Every open tab
-    /// the query names exactly shows (all the Gmail tabs, in every profile);
-    /// at most three other rows join them.
+    /// the query names or starts shows ("gma" lists all the Gmail tabs, in
+    /// every profile); at most three looser rows and bookmarks join them.
     fn chrome_rows(&self, query: &str) -> Vec<(u8, Row)> {
         use launcher_core::browser::{Band, EntryKind, SearchOptions, host_of, parse_scope, search};
         let s = self.ivars();
@@ -3182,8 +3183,8 @@ impl Controller {
         hits.into_iter()
             .filter(|hit| loose_ok || matches!(hit.band, Band::Exact | Band::Prefix))
             .filter(|hit| {
-                let exact_tab = hit.band == Band::Exact && snap.entries[hit.index].kind == EntryKind::Tab;
-                exact_tab || {
+                let pinned = matches!(hit.band, Band::Exact | Band::Prefix) && snap.entries[hit.index].kind == EntryKind::Tab;
+                pinned || {
                     others += 1;
                     others <= 3
                 }
@@ -3209,7 +3210,7 @@ impl Controller {
                     subtitle: Some(format!("{what} · {profile} · {host}")),
                     kind: Kind::Chrome {
                         profile: e.profile.clone(),
-                        exact: hit.band == Band::Exact && tab.is_some(),
+                        pinned: matches!(hit.band, Band::Exact | Band::Prefix) && tab.is_some(),
                         tab,
                         url: e.url.clone(),
                         learn: e.learn_key(),
@@ -5097,18 +5098,18 @@ fn within_budget(mut rows: Vec<Row>) -> Vec<Row> {
     if scrollable {
         return rows;
     }
-    // Every tab the query names exactly stays, and the list scrolls to
+    // Every tab the query names or starts stays, and the list scrolls to
     // reach them; other rows still stop where the panel ends.
     let mut height = 0.0;
     rows.retain(|row| {
         height += row.height();
-        height <= MAX_LIST_H || is_exact_tab(row)
+        height <= MAX_LIST_H || is_pinned_tab(row)
     });
     rows
 }
 
-fn is_exact_tab(row: &Row) -> bool {
-    matches!(row.kind, Kind::Chrome { exact: true, .. })
+fn is_pinned_tab(row: &Row) -> bool {
+    matches!(row.kind, Kind::Chrome { pinned: true, .. })
 }
 
 fn copy_text(text: &str) {
@@ -5311,17 +5312,17 @@ mod tests {
         assert_eq!(within_budget(other_rows).len(), 7);
 
         // Nine Gmail tabs across profiles all stay; a loose row past the end goes.
-        let tab = |n: usize, exact: bool| Row {
+        let tab = |n: usize, pinned: bool| Row {
             id: format!("tab:Default:{n}"),
             title: "Inbox".into(),
             subtitle: None,
-            kind: Kind::Chrome { profile: "Default".into(), tab: Some(n.to_string()), url: "https://mail.google.com/".into(), learn: String::new(), asked: "gmail".into(), exact },
+            kind: Kind::Chrome { profile: "Default".into(), tab: Some(n.to_string()), url: "https://mail.google.com/".into(), learn: String::new(), asked: "gmail".into(), pinned },
         };
         let mut chrome_rows: Vec<Row> = (0..9).map(|n| tab(n, true)).collect();
         chrome_rows.push(tab(9, false));
         let kept = within_budget(chrome_rows);
         assert_eq!(kept.len(), 9);
-        assert!(kept.iter().all(super::is_exact_tab));
+        assert!(kept.iter().all(super::is_pinned_tab));
     }
 
     #[test]
