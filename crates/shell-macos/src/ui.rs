@@ -3169,7 +3169,10 @@ impl Controller {
         let options = SearchOptions { scope: scope.as_deref(), hide_open_bookmarks: true, limit: 3 };
         let hits = search(&cleaned, &snap.entries, &profiles, &s.usage.borrow(), now(), &options);
         let asked = fold(&cleaned);
+        // Two letters inside a long title are noise next to apps.
+        let loose_ok = asked.chars().count() >= 3;
         hits.into_iter()
+            .filter(|hit| loose_ok || matches!(hit.band, Band::Exact | Band::Prefix))
             .map(|hit| {
                 let e = &snap.entries[hit.index];
                 let place = match hit.band {
