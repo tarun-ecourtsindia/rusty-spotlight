@@ -40,6 +40,8 @@ pub struct Entry {
     host: String,
     /// The host's main label, e.g. `github` for `github.com`, `google` for `mail.google.com`.
     label: String,
+    /// The host is just the label and a suffix (`github.com`), so the label names this site.
+    label_is_site: bool,
     /// Folded title, address and site aliases, for all-term matching.
     haystack: String,
     /// Site aliases for this address (`gmail`, `inbox`, …).
@@ -60,6 +62,7 @@ impl Entry {
             id: id.into(),
             title_words: words(&title),
             folded_title,
+            label_is_site: host.split('.').count() == 2,
             host,
             label,
             haystack,
@@ -259,7 +262,7 @@ pub struct SearchOptions<'a> {
 }
 
 fn classify(q: &str, entry: &Entry) -> Option<Band> {
-    if entry.folded_title == q || entry.host == q || entry.label == q || entry.aliases.iter().any(|a| a == q) {
+    if entry.folded_title == q || entry.host == q || (entry.label_is_site && entry.label == q) || entry.aliases.iter().any(|a| a == q) {
         return Some(Band::Exact);
     }
     if entry.folded_title.starts_with(q)
@@ -419,6 +422,10 @@ mod tests {
         assert_eq!(band("git"), Some(Band::Prefix), "the host");
         assert_eq!(band("rust everyone"), Some(Band::Substring), "all terms, anywhere");
         assert_eq!(band("nothing here"), None);
+        // A project page on github.io is not GitHub itself.
+        let page = [Entry::new(EntryKind::Bookmark, "work", "p", "A paper", "https://lab.github.io/paper/")];
+        let hits = search("github", &page, &profiles(), &Usage::default(), 0.0, &all(10));
+        assert_eq!(hits[0].band, Band::Prefix);
     }
 
     #[test]

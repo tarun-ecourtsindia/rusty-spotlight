@@ -61,6 +61,15 @@ fn diagnostics(args: &[String]) -> bool {
         browser::print_status();
         return true;
     }
+    if args.len() >= 2 && args[1] == "--tabs" {
+        // rusty-spotlight --tabs <query>   how the running app ranks tabs and bookmarks
+        let query = args[2..].join(" ");
+        match instance::ask(&format!("tabs {query}")) {
+            Some(answer) => print!("{answer}"),
+            None => eprintln!("Rusty Spotlight is not running, or is an older build"),
+        }
+        return true;
+    }
     // rusty-spotlight --apps            list the discovered apps
     // rusty-spotlight --rank <query>    show the ranked results for a query
     if args.len() >= 3 && args[1] == "--icon-colours" {

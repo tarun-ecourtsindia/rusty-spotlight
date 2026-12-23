@@ -20,7 +20,8 @@ fn dir() -> Option<PathBuf> {
 /// The lock, held until the returned file is dropped (the end of the process).
 /// `None`: another copy is running.
 pub fn acquire() -> Option<File> {
-    let Some(dir) = dir() else { return Some(File::open("/dev/null").ok()?) };
+    // No home folder: nothing to lock against, so start.
+    let Some(dir) = dir() else { return File::open("/dev/null").ok() };
     let _ = std::fs::create_dir_all(&dir);
     let file = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("instance.lock")).ok()?;
     match file.try_lock() {
@@ -43,6 +44,18 @@ pub fn forward_show() {
     }
 }
 
+/// Ask the running copy a question and return its answer (`tabs <query>`).
+pub fn ask(line: &str) -> Option<String> {
+    let path = dir()?.join("instance.sock");
+    let mut stream = UnixStream::connect(path).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream.write_all(format!("{}\n", line.replace('\n', " ")).as_bytes()).ok()?;
+    stream.shutdown(std::net::Shutdown::Write).ok()?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).ok()?;
+    Some(answer)
+}
+
 /// Listen for other copies. Each request is sent on `tx` for the main thread.
 /// Only the lock owner calls this, so removing a stale socket is safe.
 pub fn listen(tx: Sender<crate::Wake>) {
@@ -60,10 +73,15 @@ pub fn listen(tx: Sender<crate::Wake>) {
         for stream in listener.incoming().flatten() {
             let mut stream = stream;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-            let mut buf = [0u8; 16];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            if buf[..n].starts_with(b"show") && tx.send(crate::Wake::Show).is_err() {
-                return;
+            let mut line = String::new();
+            let _ = (&mut stream).take(4096).read_to_string(&mut line);
+            let line = line.trim_end();
+            if line == "show" {
+                if tx.send(crate::Wake::Show).is_err() {
+                    return;
+                }
+            } else if let Some(query) = line.strip_prefix("tabs ").or((line == "tabs").then_some("")) {
+                let _ = stream.write_all(crate::browser::describe(query).as_bytes());
             }
         }
     });

@@ -1,26 +1,39 @@
-//! Chrome tabs (phase 0 spike). The Chrome extension connects to a WebSocket
-//! served here on 127.0.0.1, so no other process is involved. This phase only
-//! proves the connection, identifies each profile and reads Chrome's own
-//! files; nothing reaches the panel yet.
+//! Chrome tabs and bookmark-bar links, kept in memory for the panel.
+//!
+//! - Each Chrome profile's extension connects to a WebSocket served here on
+//!   127.0.0.1, so no other process is involved. It sends that profile's
+//!   open tabs whenever they change.
+//! - Bookmark-bar links and profile names come from Chrome's own files
+//!   (`Local State`, `<profile>/Bookmarks`, `<profile>/AccountBookmarks`),
+//!   so every profile is searchable, even with Chrome closed. Reading them
+//!   needs Full Disk Access.
+//! - A connection's profile is found by its account email, else by a token
+//!   the extension keeps in its storage. A connection that matches neither,
+//!   or matches more than one profile, contributes no tabs: never a guess.
+//! - Searches read an immutable [`Snapshot`], rebuilt off the main thread
+//!   whenever something changes, so typing never waits on Chrome.
 //!
 //! Privacy: titles and URLs never reach the log or the status file. The
-//! status file holds counts, profile folder names and timestamps.
+//! status file holds counts, profile folders and names, and timestamps.
 
-use std::collections::BTreeMap;
-use std::io::ErrorKind;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use launcher_core::browser::{Entry, EntryKind, Profile};
 use serde::{Deserialize, Serialize};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tungstenite::protocol::{Role, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
 
 /// The spike extension's ID, fixed by the `key` in its manifest.
 pub const SPIKE_EXTENSION_ID: &str = "fdaphhjceobnkommiplkcehgfpdkamic";
 pub const DEFAULT_PORT: u16 = 47321;
+const PROTOCOL: u32 = 1;
 const PING_EVERY: Duration = Duration::from_secs(20);
+const TICK: Duration = Duration::from_secs(5);
 const MAX_MESSAGE: usize = 16 << 20;
 
 fn now() -> f64 {
@@ -42,18 +55,16 @@ fn status_path() -> PathBuf {
 // ------------------------------------------------------------ Chrome's files
 
 /// One Chrome profile as `Local State` describes it.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ChromeProfile {
     pub dir: String,
     pub name: String,
-    #[serde(skip)]
     pub email: String,
-    pub has_email: bool,
-    /// Links on the bookmark bar, from `Bookmarks` and `AccountBookmarks`.
-    pub bar_bookmarks: usize,
+    /// The profile's colour as Chrome stores it (ARGB), if it has one.
+    pub color: Option<i64>,
 }
 
-/// Every profile in `Local State`, sorted by folder. An unreadable file is an error string.
+/// Every profile in `Local State`, sorted by folder.
 pub fn read_profiles(root: &Path) -> Result<Vec<ChromeProfile>, String> {
     let text = std::fs::read_to_string(root.join("Local State")).map_err(|e| format!("Local State: {e}"))?;
     let state: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("Local State: {e}"))?;
@@ -63,15 +74,11 @@ pub fn read_profiles(root: &Path) -> Result<Vec<ChromeProfile>, String> {
     let mut out: Vec<ChromeProfile> = cache
         .iter()
         .filter(|(dir, _)| valid_dir(dir))
-        .map(|(dir, info)| {
-            let email = info.get("user_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            ChromeProfile {
-                dir: dir.clone(),
-                name: info.get("name").and_then(|v| v.as_str()).unwrap_or(dir).to_string(),
-                has_email: !email.is_empty(),
-                email,
-                bar_bookmarks: bar_links(&root.join(dir)),
-            }
+        .map(|(dir, info)| ChromeProfile {
+            dir: dir.clone(),
+            name: info.get("name").and_then(|v| v.as_str()).unwrap_or(dir).to_string(),
+            email: info.get("user_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            color: info.get("profile_highlight_color").or_else(|| info.get("default_avatar_fill_color")).and_then(|v| v.as_i64()),
         })
         .collect();
     out.sort_by(|a, b| a.dir.cmp(&b.dir));
@@ -82,20 +89,33 @@ fn valid_dir(dir: &str) -> bool {
     !dir.is_empty() && dir != "." && dir != ".." && !dir.contains('/') && !dir.contains('\\')
 }
 
-/// Count http(s) links under the bookmark bar of both bookmark files.
-fn bar_links(profile: &Path) -> usize {
-    fn count(node: &serde_json::Value) -> usize {
-        let own = (node.get("type").and_then(|t| t.as_str()) == Some("url")
-            && node.get("url").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("http://") || u.starts_with("https://")))
-            as usize;
-        own + node.get("children").and_then(|c| c.as_array()).map_or(0, |c| c.iter().map(count).sum())
+const BOOKMARK_FILES: [&str; 2] = ["Bookmarks", "AccountBookmarks"];
+
+/// The http(s) links under the bookmark bar of both bookmark files, nested
+/// folders included, in file order.
+fn bar_links(profile_dir: &str, folder: &Path) -> Vec<Entry> {
+    fn visit(node: &serde_json::Value, account: bool, dir: &str, out: &mut Vec<Entry>) {
+        let url = node.get("url").and_then(|u| u.as_str()).unwrap_or("");
+        if node.get("type").and_then(|t| t.as_str()) == Some("url") && launcher_core::browser::website_url(url).as_deref() == Some(url) {
+            let id = node.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let id = if account { format!("a{id}") } else { id.to_string() };
+            let title = node.get("name").and_then(|v| v.as_str()).filter(|t| !t.is_empty()).unwrap_or(url);
+            out.push(Entry::new(EntryKind::Bookmark, dir, id, title, url));
+        }
+        for child in node.get("children").and_then(|c| c.as_array()).into_iter().flatten() {
+            visit(child, account, dir, out);
+        }
     }
-    ["Bookmarks", "AccountBookmarks"]
-        .iter()
-        .filter_map(|file| std::fs::read_to_string(profile.join(file)).ok())
-        .filter_map(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .filter_map(|doc| doc.pointer("/roots/bookmark_bar").map(count))
-        .sum()
+    let mut out = Vec::new();
+    for (i, file) in BOOKMARK_FILES.iter().enumerate() {
+        let Some(doc) = std::fs::read_to_string(folder.join(file)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
+            continue;
+        };
+        if let Some(bar) = doc.pointer("/roots/bookmark_bar") {
+            visit(bar, i == 1, profile_dir, &mut out);
+        }
+    }
+    out
 }
 
 /// The profile whose signed-in account is `email`, if exactly one matches.
@@ -131,59 +151,242 @@ pub fn dir_for_token(root: &Path, profiles: &[ChromeProfile], extension_id: &str
     if found.next().is_some() { None } else { Some(first.dir.clone()) }
 }
 
-// ------------------------------------------------------------ status
+// ------------------------------------------------------------ the index
 
-#[derive(Clone, Debug, Default, Serialize)]
-struct Connection {
-    id: u64,
-    extension_id: String,
-    connected_at: f64,
-    last_message_at: f64,
-    messages: u64,
-    pongs: u64,
-    hello: bool,
-    email_dir: Option<String>,
-    token_dir: Option<String>,
-    tabs: usize,
-    last_snapshot_bytes: usize,
-    /// A tab whose address contains `rusty-phase0` was seen (gate 5 check).
-    marker_seen: bool,
-    closed_at: Option<f64>,
-    close_reason: Option<String>,
+/// How a connection's profile was established.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Identity {
+    Email,
+    Token,
 }
 
-#[derive(Debug, Default, Serialize)]
-struct Status {
-    started_at: f64,
+/// One profile as the panel sees it.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileInfo {
+    pub dir: String,
+    pub name: String,
+    pub has_email: bool,
+    pub color: Option<i64>,
+    /// An extension in this profile is connected and identified.
+    pub connected: bool,
+    pub identity: Option<Identity>,
+    pub tabs: usize,
+    pub bar_bookmarks: usize,
+}
+
+/// What a search reads: every entry in one list, built off the main thread.
+#[derive(Default)]
+pub struct Snapshot {
+    pub revision: u64,
+    pub profiles: Vec<ProfileInfo>,
+    pub entries: Vec<Entry>,
+}
+
+impl Snapshot {
+    /// The profiles as the matching core wants them.
+    pub fn core_profiles(&self) -> Vec<Profile> {
+        self.profiles.iter().map(|p| Profile { dir: p.dir.clone(), name: p.name.clone() }).collect()
+    }
+}
+
+struct Conn {
+    extension_id: String,
+    connected_at: f64,
+    dir: Option<String>,
+    identity: Option<Identity>,
+    /// Why no profile was matched, when none was.
+    unmatched: Option<String>,
+    tabs: Vec<Entry>,
+    last_snapshot_bytes: usize,
+    writer: Arc<Mutex<WebSocket<TcpStream>>>,
+    last_ping: Instant,
+}
+
+#[derive(Default)]
+struct State {
     port: u16,
     listening: bool,
     error: Option<String>,
     chrome_error: Option<String>,
-    chrome_profiles: Vec<ChromeProfile>,
-    rejected_origins: u64,
-    connections: BTreeMap<u64, Connection>,
+    profiles: Vec<ChromeProfile>,
+    bookmarks: BTreeMap<String, Vec<Entry>>,
+    /// Modification times of the files read, to notice changes.
+    seen: HashMap<PathBuf, Option<SystemTime>>,
+    conns: BTreeMap<u64, Conn>,
+    rejected: u64,
+    revision: u64,
 }
 
-type Shared = Arc<Mutex<Status>>;
+fn state() -> &'static Mutex<State> {
+    static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+    STATE.get_or_init(Mutex::default)
+}
 
-fn save(status: &Status) {
+fn current() -> &'static Mutex<Arc<Snapshot>> {
+    static SNAPSHOT: OnceLock<Mutex<Arc<Snapshot>>> = OnceLock::new();
+    SNAPSHOT.get_or_init(Mutex::default)
+}
+
+/// The latest snapshot. Cheap: a shared pointer.
+pub fn snapshot() -> Arc<Snapshot> {
+    current().lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+/// Rebuild the snapshot and the status file from `s`. Called with the lock held.
+fn publish(s: &mut State) {
+    s.revision += 1;
+    let mut profiles: Vec<ProfileInfo> = s
+        .profiles
+        .iter()
+        .map(|p| {
+            let conn = s.conns.values().find(|c| c.dir.as_deref() == Some(p.dir.as_str()));
+            ProfileInfo {
+                dir: p.dir.clone(),
+                name: p.name.clone(),
+                has_email: !p.email.is_empty(),
+                color: p.color,
+                connected: conn.is_some(),
+                identity: conn.and_then(|c| c.identity),
+                tabs: conn.map_or(0, |c| c.tabs.len()),
+                bar_bookmarks: s.bookmarks.get(&p.dir).map_or(0, Vec::len),
+            }
+        })
+        .collect();
+    profiles.sort_by(|a, b| a.name.cmp(&b.name).then(a.dir.cmp(&b.dir)));
+    let mut entries: Vec<Entry> = Vec::new();
+    for conn in s.conns.values().filter(|c| c.dir.is_some()) {
+        entries.extend(conn.tabs.iter().cloned());
+    }
+    for (dir, links) in &s.bookmarks {
+        if profiles.iter().any(|p| &p.dir == dir) {
+            entries.extend(links.iter().cloned());
+        }
+    }
+    let snapshot = Arc::new(Snapshot { revision: s.revision, profiles, entries });
+    save_status(s, &snapshot);
+    if let Ok(mut slot) = current().lock() {
+        *slot = snapshot;
+    }
+}
+
+#[derive(Serialize)]
+struct StatusConn<'a> {
+    id: u64,
+    extension_id: &'a str,
+    connected_at: f64,
+    profile: Option<&'a str>,
+    identity: Option<Identity>,
+    unmatched: Option<&'a str>,
+    tabs: usize,
+    last_snapshot_bytes: usize,
+}
+
+#[derive(Serialize)]
+struct StatusFile<'a> {
+    written_at: f64,
+    revision: u64,
+    port: u16,
+    listening: bool,
+    error: Option<&'a str>,
+    chrome_error: Option<&'a str>,
+    rejected_origins: u64,
+    entries: usize,
+    profiles: &'a [ProfileInfo],
+    connections: Vec<StatusConn<'a>>,
+}
+
+fn save_status(s: &State, snapshot: &Snapshot) {
+    let file = StatusFile {
+        written_at: now(),
+        revision: s.revision,
+        port: s.port,
+        listening: s.listening,
+        error: s.error.as_deref(),
+        chrome_error: s.chrome_error.as_deref(),
+        rejected_origins: s.rejected,
+        entries: snapshot.entries.len(),
+        profiles: &snapshot.profiles,
+        connections: s
+            .conns
+            .iter()
+            .map(|(id, c)| StatusConn {
+                id: *id,
+                extension_id: &c.extension_id,
+                connected_at: c.connected_at,
+                profile: c.dir.as_deref(),
+                identity: c.identity,
+                unmatched: c.unmatched.as_deref(),
+                tabs: c.tabs.len(),
+                last_snapshot_bytes: c.last_snapshot_bytes,
+            })
+            .collect(),
+    };
     let path = status_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(text) = serde_json::to_string_pretty(status) {
+    if let Ok(text) = serde_json::to_string_pretty(&file) {
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, text).is_ok() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
             let _ = std::fs::rename(tmp, &path);
         }
     }
 }
 
-fn update(shared: &Shared, f: impl FnOnce(&mut Status)) {
-    if let Ok(mut status) = shared.lock() {
-        f(&mut status);
-        save(&status);
+fn mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Re-read `Local State` and bookmark files whose modification time changed.
+/// Returns whether anything changed.
+fn refresh_files(s: &mut State) -> bool {
+    let root = chrome_root();
+    let mut changed = false;
+    let local_state = root.join("Local State");
+    let stamp = mtime(&local_state);
+    if s.seen.get(&local_state) != Some(&stamp) || s.chrome_error.is_some() {
+        match read_profiles(&root) {
+            Ok(list) => {
+                s.profiles = list;
+                s.chrome_error = None;
+                s.seen.insert(local_state, stamp);
+            }
+            Err(e) => {
+                if s.chrome_error.as_deref() != Some(&e) {
+                    eprintln!("[rs] chrome: {e}");
+                }
+                s.chrome_error = Some(e);
+                s.profiles.clear();
+            }
+        }
+        // A profile that disappeared takes its bookmarks and connection with it.
+        let dirs: Vec<String> = s.profiles.iter().map(|p| p.dir.clone()).collect();
+        s.bookmarks.retain(|dir, _| dirs.contains(dir));
+        for conn in s.conns.values_mut() {
+            if conn.dir.as_ref().is_some_and(|d| !dirs.contains(d)) {
+                conn.dir = None;
+                conn.identity = None;
+                conn.unmatched = Some("profile no longer in Local State".into());
+            }
+        }
+        changed = true;
     }
+    for p in s.profiles.clone() {
+        let folder = root.join(&p.dir);
+        let stamps: Vec<(PathBuf, Option<SystemTime>)> = BOOKMARK_FILES.iter().map(|f| folder.join(f)).map(|f| { let m = mtime(&f); (f, m) }).collect();
+        let stale = !s.bookmarks.contains_key(&p.dir) || stamps.iter().any(|(f, m)| s.seen.get(f) != Some(m));
+        if stale {
+            s.bookmarks.insert(p.dir.clone(), bar_links(&p.dir, &folder));
+            for (f, m) in stamps {
+                s.seen.insert(f, m);
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 // ------------------------------------------------------------ server
@@ -206,44 +409,86 @@ enum Incoming {
 
 #[derive(Deserialize)]
 struct Tab {
-    #[allow(dead_code)]
     id: i64,
+    #[serde(default)]
+    title: String,
     #[serde(default)]
     url: String,
 }
 
-/// Start serving the extension on 127.0.0.1:`port`. Accepts only the given
-/// extension IDs as the WebSocket `Origin`.
+fn ws_config() -> WebSocketConfig {
+    let mut config = WebSocketConfig::default();
+    config.max_message_size = Some(MAX_MESSAGE);
+    config.max_frame_size = Some(MAX_MESSAGE);
+    config
+}
+
+/// Start serving the extension on 127.0.0.1:`port` and watching Chrome's
+/// files. Accepts only the given extension IDs as the WebSocket `Origin`.
 pub fn start(port: u16, allowed: Vec<String>) {
-    let shared: Shared = Arc::new(Mutex::new(Status { started_at: now(), port, ..Default::default() }));
-    let root = chrome_root();
-    let profiles = read_profiles(&root);
-    update(&shared, |s| match &profiles {
-        Ok(list) => s.chrome_profiles = list.clone(),
-        Err(e) => s.chrome_error = Some(e.clone()),
-    });
+    {
+        let Ok(mut s) = state().lock() else { return };
+        s.port = port;
+        refresh_files(&mut s);
+        publish(&mut s);
+    }
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => listener,
         Err(e) => {
             eprintln!("[rs] chrome: cannot listen on 127.0.0.1:{port}: {e}");
-            update(&shared, |s| s.error = Some(e.to_string()));
+            if let Ok(mut s) = state().lock() {
+                s.error = Some(e.to_string());
+                publish(&mut s);
+            }
             return;
         }
     };
-    update(&shared, |s| s.listening = true);
-    let count = profiles.as_ref().map_or(0, Vec::len);
-    eprintln!("[rs] chrome: listening on 127.0.0.1:{port}; {count} Chrome profiles read");
+    if let Ok(mut s) = state().lock() {
+        s.listening = true;
+        publish(&mut s);
+        eprintln!("[rs] chrome: listening on 127.0.0.1:{port}; {} Chrome profiles read", s.profiles.len());
+    }
     std::thread::spawn(move || {
         let mut next = 0u64;
         for stream in listener.incoming().flatten() {
             next += 1;
-            let (shared, allowed, id) = (shared.clone(), allowed.clone(), next);
-            std::thread::spawn(move || serve(stream, id, &shared, &allowed));
+            let (allowed, id) = (allowed.clone(), next);
+            std::thread::spawn(move || serve(stream, id, &allowed));
         }
     });
+    std::thread::spawn(tick);
 }
 
-fn serve(stream: TcpStream, id: u64, shared: &Shared, allowed: &[String]) {
+/// Every few seconds: notice changed Chrome files, and keep each extension's
+/// worker awake with a message once in a while.
+fn tick() {
+    loop {
+        std::thread::sleep(TICK);
+        let writers: Vec<Arc<Mutex<WebSocket<TcpStream>>>> = {
+            let Ok(mut s) = state().lock() else { return };
+            if refresh_files(&mut s) {
+                publish(&mut s);
+            }
+            s.conns
+                .values_mut()
+                .filter(|c| c.last_ping.elapsed() >= PING_EVERY)
+                .map(|c| {
+                    c.last_ping = Instant::now();
+                    c.writer.clone()
+                })
+                .collect()
+        };
+        // Outside the state lock: a slow socket must not hold up searches.
+        for writer in writers {
+            if let Ok(mut ws) = writer.lock() {
+                // A failed write shows up on the reader, which cleans up.
+                let _ = ws.send(Message::Text(r#"{"type":"ping"}"#.into()));
+            }
+        }
+    }
+}
+
+fn serve(stream: TcpStream, id: u64, allowed: &[String]) {
     let mut extension_id = String::new();
     let check = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
         let origin = request.headers().get("origin").and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -256,106 +501,174 @@ fn serve(stream: TcpStream, id: u64, shared: &Shared, allowed: &[String]) {
         extension_id = ext.to_string();
         Ok(response)
     };
-    let mut config = tungstenite::protocol::WebSocketConfig::default();
-    config.max_message_size = Some(MAX_MESSAGE);
-    config.max_frame_size = Some(MAX_MESSAGE);
-    let mut ws = match tungstenite::accept_hdr_with_config(stream, check, Some(config)) {
+    let mut reader = match tungstenite::accept_hdr_with_config(stream, check, Some(ws_config())) {
         Ok(ws) => ws,
         Err(_) => {
-            update(shared, |s| s.rejected_origins += 1);
+            if let Ok(mut s) = state().lock() {
+                s.rejected += 1;
+                publish(&mut s);
+            }
             return;
         }
     };
-    eprintln!("[rs] chrome: connection {id} from extension {extension_id}");
-    update(shared, |s| {
-        s.connections.insert(id, Connection { id, extension_id: extension_id.clone(), connected_at: now(), ..Default::default() });
-    });
-    let _ = ws.get_ref().set_read_timeout(Some(PING_EVERY));
-    let reason = run(&mut ws, id, shared, &extension_id);
-    eprintln!("[rs] chrome: connection {id} closed: {reason}");
-    update(shared, |s| {
-        if let Some(c) = s.connections.get_mut(&id) {
-            c.closed_at = Some(now());
-            c.close_reason = Some(reason);
+    // The reader thread only reads; every write goes through `writer`, a
+    // second WebSocket over the same socket, so writes never interleave.
+    let writer = match reader.get_ref().try_clone() {
+        Ok(stream) => {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            Arc::new(Mutex::new(WebSocket::from_raw_socket(stream, Role::Server, Some(ws_config()))))
         }
-    });
+        Err(_) => return,
+    };
+    eprintln!("[rs] chrome: connection {id} from extension {extension_id}");
+    if let Ok(mut s) = state().lock() {
+        let conn = Conn {
+            extension_id: extension_id.clone(),
+            connected_at: now(),
+            dir: None,
+            identity: None,
+            unmatched: Some("waiting for hello".into()),
+            tabs: Vec::new(),
+            last_snapshot_bytes: 0,
+            writer: writer.clone(),
+            last_ping: Instant::now(),
+        };
+        s.conns.insert(id, conn);
+        publish(&mut s);
+    }
+    let reason = read_loop(&mut reader, id, &extension_id, &writer);
+    eprintln!("[rs] chrome: connection {id} closed: {reason}");
+    if let Ok(mut s) = state().lock() {
+        s.conns.remove(&id);
+        publish(&mut s);
+    }
 }
 
-fn run(ws: &mut WebSocket<TcpStream>, id: u64, shared: &Shared, extension_id: &str) -> String {
-    let root = chrome_root();
+fn send(writer: &Mutex<WebSocket<TcpStream>>, text: String) {
+    if let Ok(mut ws) = writer.lock() {
+        let _ = ws.send(Message::Text(text.into()));
+    }
+}
+
+fn read_loop(reader: &mut WebSocket<TcpStream>, id: u64, extension_id: &str, writer: &Mutex<WebSocket<TcpStream>>) -> String {
     loop {
-        let message = match ws.read() {
-            Ok(message) => message,
-            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                // Quiet for PING_EVERY: a message keeps the extension's worker awake.
-                if let Err(e) = ws.send(Message::Text(r#"{"type":"ping"}"#.into())) {
-                    return format!("ping failed: {e}");
-                }
-                continue;
-            }
+        let text = match reader.read() {
+            Ok(Message::Text(text)) => text,
+            Ok(Message::Close(_)) => return "closed by Chrome".into(),
+            Ok(_) => continue,
             Err(e) => return e.to_string(),
         };
-        let text = match message {
-            Message::Text(text) => text,
-            Message::Close(_) => return "closed by Chrome".into(),
-            _ => continue,
-        };
-        let bytes = text.len();
-        let parsed: Result<Incoming, _> = serde_json::from_str(&text);
-        let mut wanted_identity: Option<(String, String)> = None;
-        update(shared, |s| {
-            let Some(c) = s.connections.get_mut(&id) else { return };
-            c.messages += 1;
-            c.last_message_at = now();
-            match parsed {
-                Ok(Incoming::Hello { version, email, token }) => {
-                    c.hello = version == 1;
-                    wanted_identity = Some((email, token));
-                }
-                Ok(Incoming::Tabs { tabs }) => {
-                    c.tabs = tabs.len();
-                    c.last_snapshot_bytes = bytes;
-                    c.marker_seen = tabs.iter().any(|t| t.url.contains("rusty-phase0"));
-                }
-                Ok(Incoming::Pong) => c.pongs += 1,
-                Err(_) => {}
+        match serde_json::from_str::<Incoming>(&text) {
+            Ok(Incoming::Hello { version, .. }) if version != PROTOCOL => {
+                send(writer, format!(r#"{{"type":"error","message":"Rusty Spotlight speaks protocol {PROTOCOL}; reload the extension after updating both"}}"#));
+                return format!("protocol {version} refused");
             }
-        });
-        if let Some((email, token)) = wanted_identity {
-            // Re-read Local State: a profile may have been added since start.
-            let profiles = read_profiles(&root).unwrap_or_default();
-            let email_dir = dir_for_email(&profiles, &email);
-            let token_dir = dir_for_token(&root, &profiles, extension_id, &token);
-            eprintln!(
-                "[rs] chrome: connection {id} is profile {} by email, {} by token",
-                email_dir.as_deref().unwrap_or("?"),
-                token_dir.as_deref().unwrap_or("?")
-            );
-            update(shared, |s| {
-                s.chrome_profiles = profiles;
-                if let Some(c) = s.connections.get_mut(&id) {
-                    c.email_dir = email_dir;
-                    c.token_dir = token_dir;
+            Ok(Incoming::Hello { email, token, .. }) => identify(id, extension_id, &email, &token),
+            Ok(Incoming::Tabs { tabs }) => {
+                let bytes = text.len();
+                if let Ok(mut s) = state().lock() {
+                    if let Some(conn) = s.conns.get_mut(&id) {
+                        let dir = conn.dir.clone().unwrap_or_default();
+                        conn.tabs = tabs
+                            .into_iter()
+                            .filter(|t| !t.url.is_empty())
+                            .map(|t| {
+                                let title = if t.title.is_empty() { t.url.clone() } else { t.title };
+                                Entry::new(EntryKind::Tab, dir.clone(), t.id.to_string(), title, t.url)
+                            })
+                            .collect();
+                        conn.last_snapshot_bytes = bytes;
+                        publish(&mut s);
+                    }
                 }
-            });
+            }
+            Ok(Incoming::Pong) | Err(_) => {}
         }
     }
 }
 
-/// `rusty-spotlight --chrome-status`: what the running app last wrote, plus a
-/// fresh read of Chrome's files from this process.
+/// Match a connection to its profile. A unique email wins; otherwise a unique
+/// token; otherwise none. A newer connection for a profile replaces an older one.
+fn identify(id: u64, extension_id: &str, email: &str, token: &str) {
+    let root = chrome_root();
+    let Ok(mut s) = state().lock() else { return };
+    refresh_files(&mut s);
+    let by_email = dir_for_email(&s.profiles, email);
+    let found = match by_email {
+        Some(dir) => Some((dir, Identity::Email)),
+        None => dir_for_token(&root, &s.profiles, extension_id, token).map(|dir| (dir, Identity::Token)),
+    };
+    let replaced: Vec<Arc<Mutex<WebSocket<TcpStream>>>> = match &found {
+        Some((dir, _)) => s.conns.iter().filter(|(other, c)| **other != id && c.dir.as_deref() == Some(dir)).map(|(_, c)| c.writer.clone()).collect(),
+        None => Vec::new(),
+    };
+    let why = if s.chrome_error.is_some() { "Chrome's files are unreadable (Full Disk Access?)" } else { "no unique profile for this email or token" };
+    let found_dir = found.as_ref().map(|(dir, _)| dir.clone());
+    if let Some(conn) = s.conns.get_mut(&id) {
+        match found {
+            Some((dir, how)) => {
+                eprintln!("[rs] chrome: connection {id} is profile {dir} (by {how:?})");
+                for tab in &mut conn.tabs {
+                    tab.profile = dir.clone();
+                }
+                conn.dir = Some(dir);
+                conn.identity = Some(how);
+                conn.unmatched = None;
+            }
+            None => {
+                eprintln!("[rs] chrome: connection {id}: {why}");
+                conn.unmatched = Some(why.into());
+            }
+        }
+    }
+    // The older connection's tabs stop counting now; its reader ends when the socket closes.
+    let ids: Vec<u64> = s.conns.iter().filter(|(other, c)| **other != id && found_dir.is_some() && c.dir == found_dir).map(|(k, _)| *k).collect();
+    for other in ids {
+        s.conns.remove(&other);
+    }
+    publish(&mut s);
+    drop(s);
+    for writer in replaced {
+        if let Ok(mut ws) = writer.lock() {
+            let _ = ws.close(None);
+            let _ = ws.flush();
+        }
+    }
+}
+
+// ------------------------------------------------------------ diagnostics
+
+/// The ranked entries for `query`, one per line, for `rusty-spotlight --tabs`.
+/// Answered by the running app over its private instance socket.
+pub fn describe(query: &str) -> String {
+    use launcher_core::browser::{SearchOptions, parse_scope, search};
+    let snap = snapshot();
+    let profiles = snap.core_profiles();
+    let mut out = String::new();
+    let (cleaned, scope) = match parse_scope(query, &profiles) {
+        Ok(parsed) => parsed,
+        Err(e) => return format!("scope: {e:?}\n"),
+    };
+    let usage = crate::store::load();
+    let options = SearchOptions { scope: scope.as_deref(), hide_open_bookmarks: true, limit: 20 };
+    let started = Instant::now();
+    let hits = search(&cleaned, &snap.entries, &profiles, &usage, now(), &options);
+    let micros = started.elapsed().as_secs_f64() * 1e6;
+    for hit in &hits {
+        let e = &snap.entries[hit.index];
+        let profile = snap.profiles.iter().find(|p| p.dir == e.profile).map_or(e.profile.as_str(), |p| p.name.as_str());
+        let host = launcher_core::browser::host_of(&e.url).unwrap_or_default();
+        out.push_str(&format!("{:?}\t{:.2}\t{:?}\t{}\t{}\t{}\n", hit.band, hit.weight, e.kind, profile, e.title, host));
+    }
+    out.push_str(&format!("{} hits in {micros:.0} µs over {} entries (revision {})\n", hits.len(), snap.entries.len(), snap.revision));
+    out
+}
+
+/// `rusty-spotlight --chrome-status`: what the running app last wrote.
 pub fn print_status() {
     match std::fs::read_to_string(status_path()) {
         Ok(text) => println!("{text}"),
         Err(e) => println!("no status from the app ({e}); is [plugins.chrome] enabled?"),
-    }
-    match read_profiles(&chrome_root()) {
-        Ok(list) => {
-            for p in list {
-                eprintln!("{}\temail={}\tbar={}", p.dir, p.has_email, p.bar_bookmarks);
-            }
-        }
-        Err(e) => eprintln!("{e}"),
     }
 }
 
@@ -364,7 +677,7 @@ mod tests {
     use super::*;
 
     fn profile(dir: &str, email: &str) -> ChromeProfile {
-        ChromeProfile { dir: dir.into(), name: dir.into(), email: email.into(), has_email: !email.is_empty(), bar_bookmarks: 0 }
+        ChromeProfile { dir: dir.into(), name: dir.into(), email: email.into(), color: None }
     }
 
     #[test]
@@ -394,19 +707,23 @@ mod tests {
     }
 
     #[test]
-    fn bar_links_reads_both_files_and_only_the_bar() {
+    fn bar_links_reads_both_files_and_only_safe_bar_links() {
         let root = std::env::temp_dir().join(format!("rs-bar-test-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let doc = |n: usize| {
-            let links: Vec<String> = (0..n).map(|i| format!(r#"{{"type":"url","url":"https://e.com/{i}"}}"#)).collect();
+            let links: Vec<String> = (0..n).map(|i| format!(r#"{{"type":"url","id":"{i}","name":"L{i}","url":"https://e.com/{i}"}}"#)).collect();
             format!(
-                r#"{{"roots":{{"bookmark_bar":{{"children":[{{"type":"folder","children":[{}]}},{{"type":"url","url":"chrome://x"}}]}},"other":{{"children":[{{"type":"url","url":"https://o.com"}}]}}}}}}"#,
+                r#"{{"roots":{{"bookmark_bar":{{"children":[{{"type":"folder","children":[{}]}},{{"type":"url","url":"chrome://x"}},{{"type":"url","url":"javascript:alert(1)"}}]}},"other":{{"children":[{{"type":"url","url":"https://o.com"}}]}}}}}}"#,
                 links.join(",")
             )
         };
         std::fs::write(root.join("Bookmarks"), doc(3)).unwrap();
         std::fs::write(root.join("AccountBookmarks"), doc(2)).unwrap();
-        assert_eq!(bar_links(&root), 5);
+        let links = bar_links("Default", &root);
+        assert_eq!(links.len(), 5);
+        assert!(links.iter().all(|e| e.kind == EntryKind::Bookmark && e.profile == "Default"));
+        assert_eq!(links[3].id, "a0", "account bookmarks get their own ids");
+        assert_eq!(links[0].title, "L0");
         let _ = std::fs::remove_dir_all(root);
     }
 }
