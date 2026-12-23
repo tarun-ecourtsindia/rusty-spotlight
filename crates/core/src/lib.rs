@@ -2,6 +2,7 @@
 //! No OS types and no I/O, so it builds and tests on any platform.
 
 pub mod brew;
+pub mod browser;
 pub mod calc;
 pub mod rank;
 pub mod settings;
