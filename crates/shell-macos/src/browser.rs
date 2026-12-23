@@ -206,6 +206,8 @@ struct Conn {
     unmatched: Option<String>,
     tabs: Vec<Entry>,
     last_snapshot_bytes: usize,
+    /// What the hello said; commands go only to [`EXTENSION_VERSION`].
+    extension_version: String,
     writer: Arc<Mutex<WebSocket<TcpStream>>>,
     last_ping: Instant,
 }
@@ -461,6 +463,7 @@ pub fn start(port: u16, allowed: Vec<String>) {
     };
     if let Ok(mut s) = state().lock() {
         s.listening = true;
+        LISTENING.store(true, std::sync::atomic::Ordering::Relaxed);
         publish(&mut s);
         eprintln!("[rs] chrome: listening on 127.0.0.1:{port}; {} Chrome profiles read", s.profiles.len());
     }
@@ -546,6 +549,7 @@ fn serve(stream: TcpStream, id: u64, allowed: &[String]) {
             unmatched: Some("waiting for hello".into()),
             tabs: Vec::new(),
             last_snapshot_bytes: 0,
+            extension_version: String::new(),
             writer: writer.clone(),
             last_ping: Instant::now(),
         };
@@ -589,10 +593,18 @@ fn read_loop(reader: &mut WebSocket<TcpStream>, id: u64, extension_id: &str, wri
                 return format!("protocol {version} refused");
             }
             Ok(Incoming::Hello { email, token, extension_version, .. }) => {
-                if extension_version != EXTENSION_VERSION {
-                    // Reload from disk; it connects again with the new code.
+                // Reload from disk, once per profile per run: a copy on disk
+                // that is still old must not reload on every reconnect.
+                static ASKED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+                let first = ASKED.get_or_init(Mutex::default).lock().is_ok_and(|mut asked| asked.insert(format!("{email}\0{token}")));
+                if extension_version != EXTENSION_VERSION && first {
                     eprintln!("[rs] chrome: connection {id} runs extension {extension_version:?}; asking it to reload");
                     send(writer, r#"{"type":"reload"}"#.to_string());
+                }
+                if let Ok(mut s) = state().lock() {
+                    if let Some(conn) = s.conns.get_mut(&id) {
+                        conn.extension_version = extension_version;
+                    }
                 }
                 identify(id, extension_id, &email, &token)
             }
@@ -693,6 +705,10 @@ fn command(dir: &str, mut command: serde_json::Value) -> Result<std::sync::mpsc:
     let (conn_id, writer) = {
         let s = state().lock().map_err(|_| "Chrome state unavailable".to_string())?;
         let (conn_id, conn) = s.conns.iter().find(|(_, c)| c.dir.as_deref() == Some(dir)).ok_or("That Chrome profile is not connected")?;
+        if conn.extension_version != EXTENSION_VERSION {
+            // An old extension would never answer: say so now, not in 3 s.
+            return Err("The Rusty Spotlight extension in Chrome is out of date: reload it in chrome://extensions".into());
+        }
         (*conn_id, conn.writer.clone())
     };
     let request = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -765,9 +781,12 @@ pub fn default_profile(wanted: &str) -> Option<String> {
     s.profiles.first().map(|p| p.dir.clone())
 }
 
-/// Whether the index is running (the plugin was on at start).
+static LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the index is running (the plugin was on at start). Asked on
+/// every keystroke, so it never waits on the state lock.
 pub fn running() -> bool {
-    state().lock().map(|s| s.listening).unwrap_or(false)
+    LISTENING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 // ------------------------------------------------------------ diagnostics

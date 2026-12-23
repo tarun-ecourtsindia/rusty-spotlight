@@ -360,6 +360,8 @@ struct ChromeWait {
     query: String,
     /// Opening a web address: on failure it opens in the default browser.
     fallback_url: Option<String>,
+    /// (folded query, usage key) to learn once Chrome confirms.
+    learn: Option<(String, String)>,
 }
 
 /// What a Command-K action does.
@@ -3217,10 +3219,11 @@ impl Controller {
 
     /// Hold the panel until Chrome answers: it hides on success, and says
     /// why on failure (the tab was closed, the profile went away).
-    fn wait_for_chrome(&self, rx: std::sync::mpsc::Receiver<Result<(), String>>, fallback_url: Option<String>) {
+    fn wait_for_chrome(&self, rx: std::sync::mpsc::Receiver<Result<(), String>>, fallback_url: Option<String>, learn: Option<(String, String)>) {
         let s = self.ivars();
         let query = s.query.borrow().clone();
-        *s.chrome_wait.borrow_mut() = Some(ChromeWait { rx, deadline: std::time::Instant::now() + crate::browser::COMMAND_DEADLINE, query, fallback_url });
+        let deadline = std::time::Instant::now() + crate::browser::COMMAND_DEADLINE;
+        *s.chrome_wait.borrow_mut() = Some(ChromeWait { rx, deadline, query, fallback_url, learn });
         if s.chrome_timer.borrow().is_none() {
             let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(0.02, self, sel!(chromeTick:), None, true) };
             *s.chrome_timer.borrow_mut() = Some(timer);
@@ -3254,11 +3257,12 @@ impl Controller {
                 }
             }
         };
-        let fallback = s.chrome_wait.borrow().as_ref().and_then(|w| w.fallback_url.clone());
+        let (fallback, learn) = s.chrome_wait.borrow_mut().as_mut().map(|w| (w.fallback_url.take(), w.learn.take())).unwrap_or_default();
         self.stop_chrome_wait();
         match outcome {
             None => {}
             Some(Ok(())) => {
+                self.learn_chrome(learn);
                 self.dismiss();
                 switch_to_running_app(crate::browser::CHROME_APP);
             }
@@ -3270,6 +3274,16 @@ impl Controller {
                 }
                 None => self.show_chrome_error(&e),
             },
+        }
+    }
+
+    /// A tab or bookmark was opened: rank it higher for this query next time.
+    fn learn_chrome(&self, learn: Option<(String, String)>) {
+        let Some((asked, key)) = learn else { return };
+        let mut usage = self.ivars().usage.borrow_mut();
+        usage.record(&asked, &key, now());
+        if let Err(e) = store::save(&usage) {
+            eprintln!("[rs] could not save usage: {e}");
         }
     }
 
@@ -4057,7 +4071,7 @@ impl Controller {
                         return;
                     }
                     match crate::browser::open_in_profile(&dir, url) {
-                        Ok(crate::browser::Opened::Waiting(rx)) => return self.wait_for_chrome(rx, Some(url.clone())),
+                        Ok(crate::browser::Opened::Waiting(rx)) => return self.wait_for_chrome(rx, Some(url.clone()), None),
                         Ok(crate::browser::Opened::Launched) => {
                             self.dismiss();
                             return;
@@ -4073,20 +4087,17 @@ impl Controller {
                 if s.chrome_wait.borrow().is_some() {
                     return; // already sent; a second Return does nothing
                 }
-                {
-                    let mut usage = s.usage.borrow_mut();
-                    usage.record(asked, learn, now());
-                    if let Err(e) = store::save(&usage) {
-                        eprintln!("[rs] could not save usage: {e}");
-                    }
-                }
+                let learned = Some((asked.clone(), learn.clone()));
                 let sent = match tab {
                     Some(tab) => crate::browser::activate_tab(profile, tab).map(crate::browser::Opened::Waiting),
                     None => crate::browser::open_in_profile(profile, url),
                 };
                 match sent {
-                    Ok(crate::browser::Opened::Waiting(rx)) => self.wait_for_chrome(rx, None),
-                    Ok(crate::browser::Opened::Launched) => self.dismiss(),
+                    Ok(crate::browser::Opened::Waiting(rx)) => self.wait_for_chrome(rx, None, learned),
+                    Ok(crate::browser::Opened::Launched) => {
+                        self.learn_chrome(learned);
+                        self.dismiss();
+                    }
                     Err(e) => self.show_chrome_error(&e),
                 }
                 return;
