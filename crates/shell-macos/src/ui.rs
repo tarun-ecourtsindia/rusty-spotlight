@@ -346,6 +346,20 @@ enum Kind {
     Hint,
     /// One of the selected row's actions, listed by Command-K (FR-40).
     Action { act: Act, symbol: &'static str },
+    /// An open Chrome tab (`tab` is its id) or a bookmark-bar link (`tab` is
+    /// `None`) in profile `profile`. `learn` is its hashed usage key and
+    /// `asked` the folded query without `@profile`, both for learning.
+    Chrome { profile: String, tab: Option<String>, url: String, learn: String, asked: String },
+}
+
+/// A Chrome command sent from Return, waiting for the extension's answer.
+struct ChromeWait {
+    rx: std::sync::mpsc::Receiver<Result<(), String>>,
+    deadline: std::time::Instant,
+    /// The query it was asked under: typing something else drops it.
+    query: String,
+    /// Opening a web address: on failure it opens in the default browser.
+    fallback_url: Option<String>,
 }
 
 /// What a Command-K action does.
@@ -391,6 +405,8 @@ impl Row {
         match self.kind {
             Kind::App { running: true } => "Switch",
             Kind::App { running: false } | Kind::Link { .. } => "Open",
+            Kind::Chrome { tab: Some(_), .. } => "Switch",
+            Kind::Chrome { .. } => "Open",
             Kind::Value { .. } | Kind::Answer { .. } | Kind::Clip { .. } => "Copy",
             Kind::Ask { pending: true, .. } => "",
             Kind::Ask { .. } => "Ask",
@@ -580,6 +596,8 @@ pub struct State {
     brew_state: RefCell<BrewState>,
     brew_timer: RefCell<Option<Retained<NSTimer>>>,
     card_timer: RefCell<Option<Retained<NSTimer>>>,
+    chrome_wait: RefCell<Option<ChromeWait>>,
+    chrome_timer: RefCell<Option<Retained<NSTimer>>>,
     /// System Settings panes and sections, once read; and the read in progress.
     sys_settings: RefCell<Option<Vec<launcher_core::settings::Setting>>>,
     sys_settings_rx: RefCell<Option<std::sync::mpsc::Receiver<Vec<launcher_core::settings::Setting>>>>,
@@ -706,6 +724,11 @@ define_class!(
         #[unsafe(method(cardTick:))]
         fn card_tick(&self, _timer: Option<&AnyObject>) {
             self.poll_cards();
+        }
+
+        #[unsafe(method(chromeTick:))]
+        fn chrome_tick(&self, _timer: Option<&AnyObject>) {
+            self.poll_chrome();
         }
 
         #[unsafe(method(fileTick:))]
@@ -1027,6 +1050,8 @@ impl Controller {
             brew_state: RefCell::new(BrewState::default()),
             brew_timer: RefCell::new(None),
             card_timer: RefCell::new(None),
+            chrome_wait: RefCell::new(None),
+            chrome_timer: RefCell::new(None),
             sys_settings: RefCell::new(None),
             sys_settings_rx: RefCell::new(None),
             thumbs: RefCell::new(HashMap::new()),
@@ -1303,6 +1328,7 @@ impl Controller {
         if let Some(timer) = s.card_timer.borrow_mut().take() {
             timer.invalidate();
         }
+        self.stop_chrome_wait();
         if s.rows.borrow().iter().any(|r| r.id == "notice:script") {
             scripts::clear_last_failure();
         }
@@ -1704,8 +1730,8 @@ impl Controller {
                 // Where an app stands among System Settings results.
                 let place = match r.tier {
                     Tier::Alias | Tier::Exact => 0,
-                    Tier::Prefix => 2,
-                    Tier::Fuzzy => 4,
+                    Tier::Prefix => 20,
+                    Tier::Fuzzy => 40,
                 };
                 let row = Row {
                     id: item.id.clone(),
@@ -1724,9 +1750,9 @@ impl Controller {
                     .into_iter()
                     .filter_map(|saved| {
                         let place = if scripts::alias_starts(&saved.alias, &typed) {
-                            2
+                            20
                         } else if scripts::described_by(&saved, &typed) {
-                            4
+                            40
                         } else {
                             return None;
                         };
@@ -1736,8 +1762,8 @@ impl Controller {
             } else {
                 Vec::new()
             };
-            let mut placed: Vec<(u8, Row)> = apps.chain(self.setting_rows(query)).chain(scripts).collect();
-            // Stable: apps keep their order, settings theirs.
+            let mut placed: Vec<(u8, Row)> = apps.chain(self.setting_rows(query)).chain(scripts).chain(self.chrome_rows(query)).collect();
+            // Stable: apps keep their order, settings theirs, tabs theirs.
             placed.sort_by_key(|(place, _)| *place);
             placed.into_iter().map(|(_, row)| row).collect()
         };
@@ -1785,7 +1811,7 @@ impl Controller {
         let ambient = s.plugins.borrow().on("files")
             && s.config.borrow().files_ambient()
             && trimmed.chars().count() >= 2
-            && rows.iter().all(|row| matches!(row.kind, Kind::App { .. }));
+            && rows.iter().all(|row| matches!(row.kind, Kind::App { .. } | Kind::Chrome { .. }));
         if ambient {
             self.want_files(trimmed, false);
             let key = files::cache_key(trimmed, false);
@@ -3115,14 +3141,145 @@ impl Controller {
             .map(|(i, strength)| {
                 let setting = &list[i];
                 let place = match strength {
-                    Strength::Exact => 1,
-                    Strength::Prefix | Strength::Word => 3,
-                    Strength::Keyword => 5,
+                    Strength::Exact => 10,
+                    Strength::Prefix | Strength::Word => 30,
+                    Strength::Keyword => 50,
                 };
                 let subtitle = if setting.is_pane() { "System Settings".to_string() } else { format!("System Settings › {}", setting.pane) };
                 (place, Row { id: setting.url.clone(), title: setting.title.clone(), subtitle: Some(subtitle), kind: Kind::Setting { url: setting.url.clone(), icon: setting.icon.clone() } })
             })
             .collect()
+    }
+
+    /// Open Chrome tabs and bookmark-bar links for `query`, with where each
+    /// stands among apps and settings: an exact match just under an app
+    /// named exactly, a prefix under app prefixes, and so on. At most three.
+    fn chrome_rows(&self, query: &str) -> Vec<(u8, Row)> {
+        use launcher_core::browser::{Band, EntryKind, SearchOptions, host_of, parse_scope, search};
+        let s = self.ivars();
+        if query.trim().chars().count() < 2 || !s.plugins.borrow().on("chrome") || !crate::browser::running() {
+            return Vec::new();
+        }
+        let snap = crate::browser::snapshot();
+        let profiles = snap.core_profiles();
+        let Ok((cleaned, scope)) = parse_scope(query, &profiles) else { return Vec::new() };
+        if cleaned.trim().chars().count() < 2 {
+            return Vec::new();
+        }
+        let options = SearchOptions { scope: scope.as_deref(), hide_open_bookmarks: true, limit: 3 };
+        let hits = search(&cleaned, &snap.entries, &profiles, &s.usage.borrow(), now(), &options);
+        let asked = fold(&cleaned);
+        hits.into_iter()
+            .map(|hit| {
+                let e = &snap.entries[hit.index];
+                let place = match hit.band {
+                    Band::Exact => 5,
+                    Band::Prefix => 25,
+                    Band::Substring => 35,
+                    Band::Typo => 55,
+                };
+                let profile = snap.profiles.iter().find(|p| p.dir == e.profile).map_or(e.profile.as_str(), |p| p.name.as_str());
+                let host = host_of(&e.url).unwrap_or_default();
+                let (what, prefix, tab) = match e.kind {
+                    EntryKind::Tab => ("Tab", "tab", Some(e.id.clone())),
+                    EntryKind::Bookmark => ("Bookmark", "bm", None),
+                };
+                let title = if e.title.trim().is_empty() { host.clone() } else { e.title.clone() };
+                let row = Row {
+                    id: format!("{prefix}:{}:{}", e.profile, e.id),
+                    title,
+                    subtitle: Some(format!("{what} · {profile} · {host}")),
+                    kind: Kind::Chrome { profile: e.profile.clone(), tab, url: e.url.clone(), learn: e.learn_key(), asked: asked.clone() },
+                };
+                (place, row)
+            })
+            .collect()
+    }
+
+    /// The Chrome profile a web address opens in, when the Chrome plugin is
+    /// running and `route_websites` is on (the default).
+    fn website_profile(&self, url: &str) -> Option<String> {
+        let s = self.ivars();
+        if !s.plugins.borrow().on("chrome") || !crate::browser::running() {
+            return None;
+        }
+        let config = s.config.borrow();
+        if config.option("chrome", "route_websites").and_then(|v| v.as_bool()) == Some(false) {
+            return None;
+        }
+        launcher_core::browser::website_url(url).filter(|u| u == url)?;
+        let wanted = config.option("chrome", "default_profile").and_then(|v| v.as_str()).unwrap_or("Default");
+        crate::browser::default_profile(wanted)
+    }
+
+    /// Hold the panel until Chrome answers: it hides on success, and says
+    /// why on failure (the tab was closed, the profile went away).
+    fn wait_for_chrome(&self, rx: std::sync::mpsc::Receiver<Result<(), String>>, fallback_url: Option<String>) {
+        let s = self.ivars();
+        let query = s.query.borrow().clone();
+        *s.chrome_wait.borrow_mut() = Some(ChromeWait { rx, deadline: std::time::Instant::now() + crate::browser::COMMAND_DEADLINE, query, fallback_url });
+        if s.chrome_timer.borrow().is_none() {
+            let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(0.02, self, sel!(chromeTick:), None, true) };
+            *s.chrome_timer.borrow_mut() = Some(timer);
+        }
+    }
+
+    fn stop_chrome_wait(&self) {
+        let s = self.ivars();
+        s.chrome_wait.borrow_mut().take();
+        if let Some(timer) = s.chrome_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+    }
+
+    fn poll_chrome(&self) {
+        let s = self.ivars();
+        let outcome = {
+            let wait = s.chrome_wait.borrow();
+            let Some(wait) = wait.as_ref() else {
+                drop(wait);
+                return self.stop_chrome_wait();
+            };
+            if *s.query.borrow() != wait.query || !s.panel.isVisible() {
+                None // the user moved on: the answer no longer matters
+            } else {
+                match wait.rx.try_recv() {
+                    Ok(answer) => Some(answer),
+                    Err(std::sync::mpsc::TryRecvError::Empty) if std::time::Instant::now() < wait.deadline => return,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => Some(Err("Chrome did not answer".into())),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("Chrome disconnected".into())),
+                }
+            }
+        };
+        let fallback = s.chrome_wait.borrow().as_ref().and_then(|w| w.fallback_url.clone());
+        self.stop_chrome_wait();
+        match outcome {
+            None => {}
+            Some(Ok(())) => {
+                self.dismiss();
+                switch_to_running_app(crate::browser::CHROME_APP);
+            }
+            Some(Err(e)) => match fallback {
+                Some(url) => {
+                    eprintln!("[rs] chrome: {e}; opening in the default browser");
+                    self.dismiss();
+                    open_in_default_browser(&url);
+                }
+                None => self.show_chrome_error(&e),
+            },
+        }
+    }
+
+    /// Say at the top of the list why a tab or bookmark did not open. The
+    /// query stays, so the next keystroke ranks afresh.
+    fn show_chrome_error(&self, why: &str) {
+        let s = self.ivars();
+        let mut rows = s.rows.borrow().clone();
+        rows.retain(|row| row.id != "chrome:error");
+        rows.insert(0, Row { id: "chrome:error".into(), title: "Could not open that in Chrome".into(), subtitle: Some(why.to_string()), kind: Kind::Hint });
+        *s.rows.borrow_mut() = rows;
+        s.selected.set(1.min(s.rows.borrow().len() - 1));
+        self.show_rows();
     }
 
     fn clipboard_rows(&self, query: &str) -> Vec<Row> {
@@ -3380,6 +3537,8 @@ impl Controller {
             Kind::Clip { .. } => "Copy".to_string(),
             Kind::File { .. } => format!("Open {}", row.title),
             Kind::Setting { .. } => format!("Open {}", row.title),
+            Kind::Chrome { tab: Some(_), .. } => "Switch to Tab".to_string(),
+            Kind::Chrome { .. } => "Open Bookmark".to_string(),
             Kind::Brew { installed, intent, .. } => match intent {
                 BrewIntent::Default if !*installed => format!("Install {}", row.title),
                 BrewIntent::Default => format!("Manage {}", row.title),
@@ -3423,7 +3582,7 @@ impl Controller {
                     add(format!("Force Quit {}", row.title), Act::Quit { path: row.id.clone(), force: true }, "exclamationmark.octagon");
                 }
             }
-            Kind::Link { url } => add("Copy Link".into(), Act::Copy(url.clone()), "link"),
+            Kind::Link { url } | Kind::Chrome { url, .. } => add("Copy Link".into(), Act::Copy(url.clone()), "link"),
             Kind::Value { copy, expression, .. } if !copy.is_empty() => {
                 let joined = format!("{expression}{} {}", if row.id == "time" { ":" } else { " =" }, row.title);
                 add(format!("Copy “{joined}”"), Act::Copy(joined), "doc.on.doc");
@@ -3737,7 +3896,7 @@ impl Controller {
                 Kind::Script { .. } => " — Run Script".to_string(),
                 Kind::Quit { .. } => String::new(),
                 Kind::Clip { .. } | Kind::File { .. } => format!(" — {}", row.action()),
-                Kind::Setting { .. } => format!(" — {}", row.action()),
+                Kind::Setting { .. } | Kind::Chrome { .. } => format!(" — {}", row.action()),
                 Kind::Brew { .. } | Kind::BrewNav { .. } | Kind::BrewRun { .. } | Kind::BrewJob | Kind::BrewDone { .. } if row.action().is_empty() => String::new(),
                 Kind::Brew { .. } | Kind::BrewNav { .. } | Kind::BrewRun { .. } | Kind::BrewJob | Kind::BrewDone { .. } => format!(" — {}", row.action()),
                 Kind::App { .. } => match completion(&query, &row.title) {
@@ -3801,6 +3960,10 @@ impl Controller {
                 Kind::Value { .. } if row.id == "units" => Subject::Units,
                 Kind::Value { .. } => Subject::Calc,
                 Kind::Link { .. } => Subject::Link,
+                Kind::Chrome { .. } => {
+                    icon = self.icon(crate::browser::CHROME_APP);
+                    Subject::App(&icon, crate::browser::CHROME_APP)
+                }
                 Kind::Ask { .. } | Kind::Answer { .. } | Kind::Script { .. } | Kind::Card { .. } => Subject::Ask,
                 Kind::Quit { path: Some(path), .. } => {
                     icon = self.icon(path);
@@ -3884,11 +4047,46 @@ impl Controller {
                 LAUNCH_GRACE.set(Some(std::time::Instant::now() + std::time::Duration::from_secs(4)));
             }
             Kind::Link { url } => {
-                self.dismiss();
-                if let Some(url) = NSURL::URLWithString(&ns(url)) {
-                    NSWorkspace::sharedWorkspace().openURL(&url);
+                // A web address opens in the chosen Chrome profile when the
+                // Chrome plugin runs, else in the default browser.
+                if let Some(dir) = self.website_profile(url) {
+                    if s.chrome_wait.borrow().is_some() {
+                        return;
+                    }
+                    match crate::browser::open_in_profile(&dir, url) {
+                        Ok(crate::browser::Opened::Waiting(rx)) => return self.wait_for_chrome(rx, Some(url.clone())),
+                        Ok(crate::browser::Opened::Launched) => {
+                            self.dismiss();
+                            return;
+                        }
+                        Err(e) => eprintln!("[rs] chrome: {e}"),
+                    }
                 }
+                self.dismiss();
+                open_in_default_browser(url);
                 return; // a typed address is not something to learn a ranking from
+            }
+            Kind::Chrome { profile, tab, url, learn, asked } => {
+                if s.chrome_wait.borrow().is_some() {
+                    return; // already sent; a second Return does nothing
+                }
+                {
+                    let mut usage = s.usage.borrow_mut();
+                    usage.record(asked, learn, now());
+                    if let Err(e) = store::save(&usage) {
+                        eprintln!("[rs] could not save usage: {e}");
+                    }
+                }
+                let sent = match tab {
+                    Some(tab) => crate::browser::activate_tab(profile, tab).map(crate::browser::Opened::Waiting),
+                    None => crate::browser::open_in_profile(profile, url),
+                };
+                match sent {
+                    Ok(crate::browser::Opened::Waiting(rx)) => self.wait_for_chrome(rx, None),
+                    Ok(crate::browser::Opened::Launched) => self.dismiss(),
+                    Err(e) => self.show_chrome_error(&e),
+                }
+                return;
             }
             Kind::Notice { path } => {
                 self.dismiss();
@@ -4099,6 +4297,7 @@ impl Controller {
             Kind::Setting { icon, .. } => picture(self.pane_icon(icon)),
             Kind::Clip { icon_path: Some(path), .. } => picture(self.icon(path)),
             Kind::Quit { path: Some(path), .. } => picture(self.icon(path)),
+            Kind::Chrome { tab: Some(_), .. } => picture(self.icon(crate::browser::CHROME_APP)),
             Kind::Script { saved, .. } if saved.icon.is_some() => match scripts::icon_named(saved.icon.as_deref().unwrap_or_default()) {
                 scripts::Icon::File(path) => picture(self.picture(&path.to_string_lossy())),
                 scripts::Icon::Symbol(name) => {
@@ -4124,6 +4323,7 @@ impl Controller {
                     Kind::Hint if row.id == "script:none" => "applescript",
                     Kind::Notice { .. } => "exclamationmark.triangle",
                     Kind::Clip { .. } => "doc.on.clipboard",
+                    Kind::Chrome { .. } => "bookmark",
                     Kind::Brew { outdated: true, .. } => "arrow.up.circle.fill",
                     Kind::Brew { pinned: true, .. } => "pin.fill",
                     Kind::Brew { installed: true, .. } => "checkmark.circle.fill",
@@ -4136,6 +4336,7 @@ impl Controller {
                     Kind::Hint if row.id == "brew:job" || row.id == "brew:wait" => "arrow.triangle.2.circlepath",
                     Kind::Hint if row.id == "brew:done" || row.id == "brew:uptodate" => "checkmark.seal",
                     Kind::Hint if row.id == "brew:err" => "exclamationmark.triangle",
+                    Kind::Hint if row.id == "chrome:error" => "exclamationmark.triangle",
                     Kind::Hint => "info.circle",
                     _ => "globe",
                 };
@@ -4677,6 +4878,13 @@ fn has_live_window(pid: i32) -> bool {
             }
         }
         false
+    }
+}
+
+/// Open `url` with the system's default browser.
+fn open_in_default_browser(url: &str) {
+    if let Some(url) = NSURL::URLWithString(&ns(url)) {
+        NSWorkspace::sharedWorkspace().openURL(&url);
     }
 }
 

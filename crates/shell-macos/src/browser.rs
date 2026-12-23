@@ -29,9 +29,16 @@ use tungstenite::protocol::{Role, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
 
 /// The spike extension's ID, fixed by the `key` in its manifest.
+/// Where Chrome is installed; its icon marks tab rows.
+pub const CHROME_APP: &str = "/Applications/Google Chrome.app";
 pub const SPIKE_EXTENSION_ID: &str = "fdaphhjceobnkommiplkcehgfpdkamic";
 pub const DEFAULT_PORT: u16 = 47321;
 const PROTOCOL: u32 = 1;
+/// The extension version this build expects. An older one is asked to reload
+/// itself, which picks up its files from disk.
+const EXTENSION_VERSION: &str = "0.0.2";
+/// How long a command waits for Chrome before it is reported as failed.
+pub const COMMAND_DEADLINE: Duration = Duration::from_secs(3);
 const PING_EVERY: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_secs(5);
 const MAX_MESSAGE: usize = 16 << 20;
@@ -400,6 +407,15 @@ enum Incoming {
         email: String,
         #[serde(default)]
         token: String,
+        #[serde(default)]
+        extension_version: String,
+    },
+    /// The answer to a command Rusty sent.
+    Result {
+        id: u64,
+        ok: bool,
+        #[serde(default)]
+        error: String,
     },
     Tabs {
         tabs: Vec<Tab>,
@@ -538,6 +554,15 @@ fn serve(stream: TcpStream, id: u64, allowed: &[String]) {
     }
     let reason = read_loop(&mut reader, id, &extension_id, &writer);
     eprintln!("[rs] chrome: connection {id} closed: {reason}");
+    // Commands still waiting on this connection will not be answered.
+    if let Ok(mut waiting) = pending().lock() {
+        let lost: Vec<u64> = waiting.iter().filter(|(_, (conn, _))| *conn == id).map(|(k, _)| *k).collect();
+        for request in lost {
+            if let Some((_, reply)) = waiting.remove(&request) {
+                let _ = reply.send(Err("Chrome disconnected before answering".into()));
+            }
+        }
+    }
     if let Ok(mut s) = state().lock() {
         s.conns.remove(&id);
         publish(&mut s);
@@ -563,7 +588,20 @@ fn read_loop(reader: &mut WebSocket<TcpStream>, id: u64, extension_id: &str, wri
                 send(writer, format!(r#"{{"type":"error","message":"Rusty Spotlight speaks protocol {PROTOCOL}; reload the extension after updating both"}}"#));
                 return format!("protocol {version} refused");
             }
-            Ok(Incoming::Hello { email, token, .. }) => identify(id, extension_id, &email, &token),
+            Ok(Incoming::Hello { email, token, extension_version, .. }) => {
+                if extension_version != EXTENSION_VERSION {
+                    // Reload from disk; it connects again with the new code.
+                    eprintln!("[rs] chrome: connection {id} runs extension {extension_version:?}; asking it to reload");
+                    send(writer, r#"{"type":"reload"}"#.to_string());
+                }
+                identify(id, extension_id, &email, &token)
+            }
+            Ok(Incoming::Result { id: request, ok, error }) => {
+                let waiting = pending().lock().ok().and_then(|mut p| p.remove(&request));
+                if let Some((_, reply)) = waiting {
+                    let _ = reply.send(if ok { Ok(()) } else { Err(if error.is_empty() { "Chrome refused".into() } else { error }) });
+                }
+            }
             Ok(Incoming::Tabs { tabs }) => {
                 let bytes = text.len();
                 if let Ok(mut s) = state().lock() {
@@ -634,6 +672,102 @@ fn identify(id: u64, extension_id: &str, email: &str, token: &str) {
             let _ = ws.flush();
         }
     }
+}
+
+// ------------------------------------------------------------ commands
+
+type Reply = std::sync::mpsc::Sender<Result<(), String>>;
+
+/// Commands sent to an extension and not yet answered: request id to
+/// (connection id, where the answer goes).
+fn pending() -> &'static Mutex<HashMap<u64, (u64, Reply)>> {
+    static PENDING: OnceLock<Mutex<HashMap<u64, (u64, Reply)>>> = OnceLock::new();
+    PENDING.get_or_init(Mutex::default)
+}
+
+/// Send `command` (a JSON object without `id`) to the extension connected in
+/// profile `dir`. The answer arrives on the returned channel; the caller
+/// applies [`COMMAND_DEADLINE`].
+fn command(dir: &str, mut command: serde_json::Value) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let (conn_id, writer) = {
+        let s = state().lock().map_err(|_| "Chrome state unavailable".to_string())?;
+        let (conn_id, conn) = s.conns.iter().find(|(_, c)| c.dir.as_deref() == Some(dir)).ok_or("That Chrome profile is not connected")?;
+        (*conn_id, conn.writer.clone())
+    };
+    let request = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    command["id"] = request.into();
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Ok(mut waiting) = pending().lock() {
+        waiting.insert(request, (conn_id, tx));
+    }
+    let sent = writer.lock().map_err(|_| "Chrome connection busy".to_string()).and_then(|mut ws| {
+        ws.send(Message::Text(command.to_string().into())).map_err(|e| format!("Could not reach Chrome: {e}"))
+    });
+    if let Err(e) = sent {
+        if let Ok(mut waiting) = pending().lock() {
+            waiting.remove(&request);
+        }
+        return Err(e);
+    }
+    Ok(rx)
+}
+
+/// Switch to tab `tab_id` in profile `dir` and focus its window.
+pub fn activate_tab(dir: &str, tab_id: &str) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, String> {
+    let tab: i64 = tab_id.parse().map_err(|_| "Invalid tab".to_string())?;
+    command(dir, serde_json::json!({"type": "activate", "tabId": tab}))
+}
+
+/// How an address is opened in a profile.
+pub enum Opened {
+    /// Through that profile's extension; the answer comes on the channel.
+    Waiting(std::sync::mpsc::Receiver<Result<(), String>>),
+    /// Chrome was started with the address; there is no answer to wait for.
+    Launched,
+}
+
+/// Open `url` (http or https only) in a new tab of profile `dir`. Uses the
+/// profile's extension when it is connected, else starts Chrome in that
+/// profile with the address.
+pub fn open_in_profile(dir: &str, url: &str) -> Result<Opened, String> {
+    if launcher_core::browser::website_url(url).as_deref() != Some(url) {
+        return Err("Only http and https addresses open in Chrome".into());
+    }
+    let known = state().lock().map(|s| s.profiles.iter().any(|p| p.dir == dir)).unwrap_or(false);
+    if !known || !valid_dir(dir) {
+        return Err(format!("Chrome profile {dir} is not available"));
+    }
+    if let Ok(rx) = command(dir, serde_json::json!({"type": "open", "url": url})) {
+        return Ok(Opened::Waiting(rx));
+    }
+    // `-n` hands the arguments to the running Chrome, or starts it.
+    std::process::Command::new("/usr/bin/open")
+        .args(["-na", "Google Chrome", "--args"])
+        .arg(format!("--profile-directory={dir}"))
+        .arg(url)
+        .spawn()
+        .map_err(|e| format!("Could not start Chrome: {e}"))?;
+    Ok(Opened::Launched)
+}
+
+/// The profile new addresses open in: `wanted` if Chrome has it, else
+/// `Default`, else the first profile.
+pub fn default_profile(wanted: &str) -> Option<String> {
+    let s = state().lock().ok()?;
+    let has = |dir: &str| s.profiles.iter().any(|p| p.dir == dir);
+    if has(wanted) {
+        return Some(wanted.to_string());
+    }
+    if has("Default") {
+        return Some("Default".into());
+    }
+    s.profiles.first().map(|p| p.dir.clone())
+}
+
+/// Whether the index is running (the plugin was on at start).
+pub fn running() -> bool {
+    state().lock().map(|s| s.listening).unwrap_or(false)
 }
 
 // ------------------------------------------------------------ diagnostics

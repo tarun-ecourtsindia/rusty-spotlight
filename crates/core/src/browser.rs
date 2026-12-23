@@ -409,7 +409,7 @@ mod tests {
         // "inbo" matches literally, so the typo pass does not run.
         assert!(found("inbo", &all(10)).iter().all(|h| h.2 != Band::Typo));
         assert!(!one_edit("ab", "abc"), "short words never match by typo");
-        assert!(one_edit("gmal", "gmail") && one_edit("gmial", "gmail") == false);
+        assert!(one_edit("gmal", "gmail") && !one_edit("gmial", "gmail"));
     }
 
     #[test]
