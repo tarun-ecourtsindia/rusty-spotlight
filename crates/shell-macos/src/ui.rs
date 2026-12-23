@@ -349,7 +349,8 @@ enum Kind {
     /// An open Chrome tab (`tab` is its id) or a bookmark-bar link (`tab` is
     /// `None`) in profile `profile`. `learn` is its hashed usage key and
     /// `asked` the folded query without `@profile`, both for learning.
-    Chrome { profile: String, tab: Option<String>, url: String, learn: String, asked: String },
+    /// `exact`: an open tab named by the query; every one of those shows.
+    Chrome { profile: String, tab: Option<String>, url: String, learn: String, asked: String, exact: bool },
 }
 
 /// A Chrome command sent from Return, waiting for the extension's answer.
@@ -1820,7 +1821,9 @@ impl Controller {
             if let Some(hits) = s.file_cache.borrow().get(&key).filter(|hits| !hits.is_empty()).cloned() {
                 let files: Vec<Row> = hits.iter().take(3).map(file_row).collect();
                 let room = MAX_ROWS.saturating_sub(files.len());
-                rows.truncate(room);
+                // Files never push out a tab the query names exactly.
+                let pinned = rows.iter().rposition(is_exact_tab).map_or(0, |i| i + 1);
+                rows.truncate(room.max(pinned));
                 rows.extend(files);
             }
         } else {
@@ -3155,7 +3158,9 @@ impl Controller {
 
     /// Open Chrome tabs and bookmark-bar links for `query`, with where each
     /// stands among apps and settings: an exact match just under an app
-    /// named exactly, a prefix under app prefixes, and so on. At most three.
+    /// named exactly, a prefix under app prefixes, and so on. Every open tab
+    /// the query names exactly shows (all the Gmail tabs, in every profile);
+    /// at most three other rows join them.
     fn chrome_rows(&self, query: &str) -> Vec<(u8, Row)> {
         use launcher_core::browser::{Band, EntryKind, SearchOptions, host_of, parse_scope, search};
         let s = self.ivars();
@@ -3168,13 +3173,21 @@ impl Controller {
         if cleaned.trim().chars().count() < 2 {
             return Vec::new();
         }
-        let options = SearchOptions { scope: scope.as_deref(), hide_open_bookmarks: true, limit: 3 };
+        let options = SearchOptions { scope: scope.as_deref(), hide_open_bookmarks: true, limit: 200 };
         let hits = search(&cleaned, &snap.entries, &profiles, &s.usage.borrow(), now(), &options);
         let asked = fold(&cleaned);
         // Two letters inside a long title are noise next to apps.
         let loose_ok = asked.chars().count() >= 3;
+        let mut others = 0;
         hits.into_iter()
             .filter(|hit| loose_ok || matches!(hit.band, Band::Exact | Band::Prefix))
+            .filter(|hit| {
+                let exact_tab = hit.band == Band::Exact && snap.entries[hit.index].kind == EntryKind::Tab;
+                exact_tab || {
+                    others += 1;
+                    others <= 3
+                }
+            })
             .map(|hit| {
                 let e = &snap.entries[hit.index];
                 let place = match hit.band {
@@ -3194,7 +3207,14 @@ impl Controller {
                     id: format!("{prefix}:{}:{}", e.profile, e.id),
                     title,
                     subtitle: Some(format!("{what} · {profile} · {host}")),
-                    kind: Kind::Chrome { profile: e.profile.clone(), tab, url: e.url.clone(), learn: e.learn_key(), asked: asked.clone() },
+                    kind: Kind::Chrome {
+                        profile: e.profile.clone(),
+                        exact: hit.band == Band::Exact && tab.is_some(),
+                        tab,
+                        url: e.url.clone(),
+                        learn: e.learn_key(),
+                        asked: asked.clone(),
+                    },
                 };
                 (place, row)
             })
@@ -4083,7 +4103,7 @@ impl Controller {
                 open_in_default_browser(url);
                 return; // a typed address is not something to learn a ranking from
             }
-            Kind::Chrome { profile, tab, url, learn, asked } => {
+            Kind::Chrome { profile, tab, url, learn, asked, .. } => {
                 if s.chrome_wait.borrow().is_some() {
                     return; // already sent; a second Return does nothing
                 }
@@ -5077,12 +5097,18 @@ fn within_budget(mut rows: Vec<Row>) -> Vec<Row> {
     if scrollable {
         return rows;
     }
+    // Every tab the query names exactly stays, and the list scrolls to
+    // reach them; other rows still stop where the panel ends.
     let mut height = 0.0;
     rows.retain(|row| {
         height += row.height();
-        height <= MAX_LIST_H
+        height <= MAX_LIST_H || is_exact_tab(row)
     });
     rows
+}
+
+fn is_exact_tab(row: &Row) -> bool {
+    matches!(row.kind, Kind::Chrome { exact: true, .. })
 }
 
 fn copy_text(text: &str) {
@@ -5283,6 +5309,19 @@ mod tests {
 
         let other_rows = (0..9).map(|_| hint("other", "Other result")).collect();
         assert_eq!(within_budget(other_rows).len(), 7);
+
+        // Nine Gmail tabs across profiles all stay; a loose row past the end goes.
+        let tab = |n: usize, exact: bool| Row {
+            id: format!("tab:Default:{n}"),
+            title: "Inbox".into(),
+            subtitle: None,
+            kind: Kind::Chrome { profile: "Default".into(), tab: Some(n.to_string()), url: "https://mail.google.com/".into(), learn: String::new(), asked: "gmail".into(), exact },
+        };
+        let mut chrome_rows: Vec<Row> = (0..9).map(|n| tab(n, true)).collect();
+        chrome_rows.push(tab(9, false));
+        let kept = within_budget(chrome_rows);
+        assert_eq!(kept.len(), 9);
+        assert!(kept.iter().all(super::is_exact_tab));
     }
 
     #[test]
