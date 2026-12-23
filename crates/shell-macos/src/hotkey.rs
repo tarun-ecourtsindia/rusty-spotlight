@@ -114,10 +114,12 @@ pub enum Mode {
     Clipboard,
     Files,
     Brew,
+    /// Chrome tabs and bookmarks only.
+    Chrome,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 3] = [Mode::Clipboard, Mode::Files, Mode::Brew];
+    pub const ALL: [Mode; 4] = [Mode::Clipboard, Mode::Files, Mode::Brew, Mode::Chrome];
 
     /// The plugin's id, as in `[plugins.<id>]`.
     pub fn id(self) -> &'static str {
@@ -125,6 +127,7 @@ impl Mode {
             Mode::Clipboard => "clipboard",
             Mode::Files => "files",
             Mode::Brew => "brew",
+            Mode::Chrome => "chrome",
         }
     }
 
@@ -134,6 +137,7 @@ impl Mode {
             Mode::Clipboard => "clipboard history",
             Mode::Files => "file search",
             Mode::Brew => "Homebrew search",
+            Mode::Chrome => "Chrome tabs",
         }
     }
 }
@@ -142,6 +146,8 @@ impl Mode {
 enum Slot {
     Launch,
     Mode(Mode),
+    /// Pause or resume YouTube; opens nothing.
+    Playback,
 }
 
 struct Registered {
@@ -157,6 +163,7 @@ thread_local! {
     static PROBLEM: RefCell<Option<String>> = const { RefCell::new(None) };
     static ON_LAUNCH: Cell<Option<fn()>> = const { Cell::new(None) };
     static ON_MODE: Cell<Option<fn(Mode)>> = const { Cell::new(None) };
+    static ON_PLAYBACK: Cell<Option<fn()>> = const { Cell::new(None) };
     static READY: Cell<bool> = const { Cell::new(false) };
     /// Shortcuts lifted while Settings is recording a new one.
     static PAUSED: RefCell<Vec<(Slot, Shortcut)>> = const { RefCell::new(Vec::new()) };
@@ -165,13 +172,14 @@ thread_local! {
 /// Register the shortcut from config.toml (or RS_HOTKEY) and route presses
 /// to `on_press`. A failure leaves the app usable from the menu bar.
 /// `on_mode` runs for a plugin's own shortcut, once one is set.
-pub fn init(wanted: &str, on_press: fn(), on_mode: fn(Mode)) {
+pub fn init(wanted: &str, on_press: fn(), on_mode: fn(Mode), on_playback: fn()) {
     let shortcut = parse(wanted).unwrap_or_else(|| {
         eprintln!("[rs] hotkey {wanted:?} not understood; using option+space");
         parse("option+space").expect("valid")
     });
     ON_LAUNCH.set(Some(on_press));
     ON_MODE.set(Some(on_mode));
+    ON_PLAYBACK.set(Some(on_playback));
     match GlobalHotKeyManager::new() {
         Ok(manager) => MANAGER.set(Some(manager)),
         Err(e) => {
@@ -207,6 +215,12 @@ pub fn init(wanted: &str, on_press: fn(), on_mode: fn(Mode)) {
                 event_log(&format!("{} hotkey pressed", mode.id()));
                 if let Some(open) = ON_MODE.get() {
                     open(mode);
+                }
+            }
+            Slot::Playback => {
+                event_log("playback hotkey pressed");
+                if let Some(toggle) = ON_PLAYBACK.get() {
+                    toggle();
                 }
             }
         }
@@ -289,28 +303,42 @@ pub fn change(shortcut: &Shortcut) -> Result<(), String> {
 /// Register a plugin's shortcut from its config text. Empty clears it.
 /// Before `init`, this does nothing.
 pub fn set_mode(mode: Mode, text: &str) -> Result<(), String> {
+    set_slot(Slot::Mode(mode), mode.id(), text)
+}
+
+/// The YouTube pause/resume shortcut (`[plugins.chrome] playback_hotkey`).
+pub fn set_playback(text: &str) -> Result<(), String> {
+    set_slot(Slot::Playback, "chrome playback", text)
+}
+
+/// The YouTube shortcut, when one is registered.
+pub fn playback_current() -> Option<Shortcut> {
+    REGISTERED.with_borrow(|all| all.iter().find(|r| r.slot == Slot::Playback).map(|r| r.shortcut.clone()))
+}
+
+fn set_slot(slot: Slot, what: &str, text: &str) -> Result<(), String> {
     if !READY.get() {
         return Ok(());
     }
-    let slot = Slot::Mode(mode);
     let text = text.trim();
     if text.is_empty() {
         unregister_slot(slot);
         return Ok(());
     }
-    let shortcut = parse(text).ok_or_else(|| format!("{} shortcut {text:?} was not understood", mode.id()))?;
+    let shortcut = parse(text).ok_or_else(|| format!("{what} shortcut {text:?} was not understood"))?;
     // One shortcut cannot open two things.
     let taken = REGISTERED.with_borrow(|all| all.iter().find(|r| r.slot != slot && r.shortcut == shortcut).map(|r| r.slot));
     match taken {
         Some(Slot::Launch) => return Err(format!("{} already opens the launcher", shortcut.name)),
         Some(Slot::Mode(other)) => return Err(format!("{} already opens {}", shortcut.name, other.opens())),
+        Some(Slot::Playback) => return Err(format!("{} already pauses YouTube", shortcut.name)),
         None => {}
     }
     if REGISTERED.with_borrow(|all| all.iter().any(|r| r.slot == slot && r.shortcut == shortcut)) {
         return Ok(());
     }
     // On failure (another app owns it) the previous shortcut goes back.
-    let previous = mode_current(mode);
+    let previous = REGISTERED.with_borrow(|all| all.iter().find(|r| r.slot == slot).map(|r| r.shortcut.clone()));
     unregister_slot(slot);
     let result = register(slot, &shortcut);
     if result.is_err() {

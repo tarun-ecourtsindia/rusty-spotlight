@@ -218,7 +218,7 @@ pub fn parse_scope(query: &str, profiles: &[Profile]) -> Result<(String, Option<
             kept.push(word);
             continue;
         };
-        let named = |p: &&Profile| p.dir.eq_ignore_ascii_case(token) || p.name.replace(' ', "-").eq_ignore_ascii_case(token);
+        let named = |p: &&Profile| p.dir.replace(' ', "-").eq_ignore_ascii_case(token) || p.name.replace(' ', "-").eq_ignore_ascii_case(token);
         let matches: Vec<&Profile> = profiles.iter().filter(named).collect();
         match matches.as_slice() {
             [] => return Err(ScopeError::Unknown(word.to_string())),
@@ -227,6 +227,16 @@ pub fn parse_scope(query: &str, profiles: &[Profile]) -> Result<(String, Option<
         }
     }
     Ok((kept.join(" "), scope))
+}
+
+/// The `@word` that [`parse_scope`] reads as profile `dir`: its name when no
+/// other profile shares it, else its folder. `None` if neither is unique.
+pub fn scope_token(dir: &str, profiles: &[Profile]) -> Option<String> {
+    let profile = profiles.iter().find(|p| p.dir == dir)?;
+    [profile.name.replace(' ', "-"), profile.dir.replace(' ', "-")]
+        .into_iter()
+        .map(|word| format!("@{word}"))
+        .find(|token| matches!(parse_scope(token, profiles), Ok((_, Some(found))) if found == dir))
 }
 
 // ------------------------------------------------------------ search
@@ -504,7 +514,8 @@ mod tests {
         assert_eq!(parse_scope("https://example.com/@work @work", &list), Ok(("https://example.com/@work".into(), Some("Profile 3".into()))));
         assert_eq!(parse_scope("@missing gmail", &list), Err(ScopeError::Unknown("@missing".into())));
         assert_eq!(parse_scope("@facetouchup.com gmail", &list), Err(ScopeError::Ambiguous("@facetouchup.com".into())));
-        assert_eq!(parse_scope("@Profile-7 gmail", &list), Err(ScopeError::Unknown("@Profile-7".into())), "folders are not hyphenated");
+        // Two profiles share a name: the folder, hyphenated, tells them apart.
+        assert_eq!(parse_scope("@Profile-7 gmail", &list), Ok(("gmail".into(), Some("Profile 7".into()))));
     }
 
     #[test]
@@ -543,5 +554,23 @@ mod tests {
         }
         // Not the release budget (measured on the real index later): a guard against a slow regression.
         assert!(start.elapsed().as_millis() < 500, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn scope_tokens_round_trip_for_every_profile() {
+        // Two profiles share a name, one folder has a space: as in Chrome.
+        let profiles = vec![
+            Profile { dir: "Default".into(), name: "Your Chrome".into() },
+            Profile { dir: "Profile 2".into(), name: "facetouchup.com".into() },
+            Profile { dir: "Profile 5".into(), name: "facetouchup.com".into() },
+            Profile { dir: "Profile 3".into(), name: "ecourtsindia.com".into() },
+        ];
+        for p in &profiles {
+            let token = scope_token(&p.dir, &profiles).expect("a token");
+            let (rest, scope) = parse_scope(&format!("{token} gmail"), &profiles).unwrap();
+            assert_eq!((rest.as_str(), scope.as_deref()), ("gmail", Some(p.dir.as_str())), "{token}");
+        }
+        assert_eq!(scope_token("Profile 3", &profiles).as_deref(), Some("@ecourtsindia.com"));
+        assert_eq!(scope_token("Profile 2", &profiles).as_deref(), Some("@Profile-2"));
     }
 }

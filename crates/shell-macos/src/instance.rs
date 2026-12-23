@@ -48,7 +48,7 @@ pub fn forward_show() {
 pub fn ask(line: &str) -> Option<String> {
     let path = dir()?.join("instance.sock");
     let mut stream = UnixStream::connect(path).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(25))).ok()?;
     stream.write_all(format!("{}\n", line.replace('\n', " ")).as_bytes()).ok()?;
     stream.shutdown(std::net::Shutdown::Write).ok()?;
     let mut answer = String::new();
@@ -80,6 +80,31 @@ pub fn listen(tx: Sender<crate::Wake>) {
                 if tx.send(crate::Wake::Show).is_err() {
                     return;
                 }
+            } else if let Some(query) = line.strip_prefix("rows ").or((line == "rows").then_some("")) {
+                let (reply, answer) = std::sync::mpsc::channel();
+                if tx.send(crate::Wake::Rows(query.to_string(), reply)).is_err() {
+                    return;
+                }
+                if let Ok(text) = answer.recv_timeout(Duration::from_secs(3)) {
+                    let _ = stream.write_all(text.as_bytes());
+                }
+            } else if let Some(what) = line.strip_prefix("playback ") {
+                use crate::browser::Playback;
+                let what = match what.trim() {
+                    "pause" => Playback::Pause,
+                    "resume" | "play" => Playback::Resume,
+                    _ => Playback::Toggle,
+                };
+                let answer = crate::browser::playback(what, None);
+                // Up to a few seconds per profile: never in the way of "show".
+                std::thread::spawn(move || {
+                    let text = match answer.recv_timeout(Duration::from_secs(20)) {
+                        Ok(Ok(said)) => said,
+                        Ok(Err(e)) => format!("failed: {e}"),
+                        Err(_) => "no answer".into(),
+                    };
+                    let _ = stream.write_all(format!("{text}\n").as_bytes());
+                });
             } else if let Some(query) = line.strip_prefix("tabs ").or((line == "tabs").then_some("")) {
                 let _ = stream.write_all(crate::browser::describe(query).as_bytes());
             }

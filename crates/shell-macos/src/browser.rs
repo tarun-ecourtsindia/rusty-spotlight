@@ -36,7 +36,7 @@ pub const DEFAULT_PORT: u16 = 47321;
 const PROTOCOL: u32 = 1;
 /// The extension version this build expects. An older one is asked to reload
 /// itself, which picks up its files from disk.
-const EXTENSION_VERSION: &str = "0.0.2";
+const EXTENSION_VERSION: &str = "0.0.3";
 /// How long a command waits for Chrome before it is reported as failed.
 pub const COMMAND_DEADLINE: Duration = Duration::from_secs(3);
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -238,6 +238,11 @@ fn current() -> &'static Mutex<Arc<Snapshot>> {
 }
 
 /// The latest snapshot. Cheap: a shared pointer.
+/// The snapshot's revision: it changes whenever tabs or bookmarks do.
+pub fn revision() -> u64 {
+    current().lock().map(|s| s.revision).unwrap_or(0)
+}
+
 pub fn snapshot() -> Arc<Snapshot> {
     current().lock().map(|s| s.clone()).unwrap_or_default()
 }
@@ -418,6 +423,8 @@ enum Incoming {
         ok: bool,
         #[serde(default)]
         error: String,
+        #[serde(default)]
+        data: serde_json::Value,
     },
     Tabs {
         tabs: Vec<Tab>,
@@ -608,10 +615,10 @@ fn read_loop(reader: &mut WebSocket<TcpStream>, id: u64, extension_id: &str, wri
                 }
                 identify(id, extension_id, &email, &token)
             }
-            Ok(Incoming::Result { id: request, ok, error }) => {
+            Ok(Incoming::Result { id: request, ok, error, data }) => {
                 let waiting = pending().lock().ok().and_then(|mut p| p.remove(&request));
                 if let Some((_, reply)) = waiting {
-                    let _ = reply.send(if ok { Ok(()) } else { Err(if error.is_empty() { "Chrome refused".into() } else { error }) });
+                    let _ = reply.send(if ok { Ok(data) } else { Err(if error.is_empty() { "Chrome refused".into() } else { error }) });
                 }
             }
             Ok(Incoming::Tabs { tabs }) => {
@@ -688,7 +695,9 @@ fn identify(id: u64, extension_id: &str, email: &str, token: &str) {
 
 // ------------------------------------------------------------ commands
 
-type Reply = std::sync::mpsc::Sender<Result<(), String>>;
+/// What the extension answered: its data on success, else why not.
+pub type Answer = Result<serde_json::Value, String>;
+type Reply = std::sync::mpsc::Sender<Answer>;
 
 /// Commands sent to an extension and not yet answered: request id to
 /// (connection id, where the answer goes).
@@ -700,7 +709,7 @@ fn pending() -> &'static Mutex<HashMap<u64, (u64, Reply)>> {
 /// Send `command` (a JSON object without `id`) to the extension connected in
 /// profile `dir`. The answer arrives on the returned channel; the caller
 /// applies [`COMMAND_DEADLINE`].
-fn command(dir: &str, mut command: serde_json::Value) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, String> {
+fn command(dir: &str, mut command: serde_json::Value) -> Result<std::sync::mpsc::Receiver<Answer>, String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let (conn_id, writer) = {
         let s = state().lock().map_err(|_| "Chrome state unavailable".to_string())?;
@@ -730,15 +739,116 @@ fn command(dir: &str, mut command: serde_json::Value) -> Result<std::sync::mpsc:
 }
 
 /// Switch to tab `tab_id` in profile `dir` and focus its window.
-pub fn activate_tab(dir: &str, tab_id: &str) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, String> {
+pub fn activate_tab(dir: &str, tab_id: &str) -> Result<std::sync::mpsc::Receiver<Answer>, String> {
     let tab: i64 = tab_id.parse().map_err(|_| "Invalid tab".to_string())?;
     command(dir, serde_json::json!({"type": "activate", "tabId": tab}))
+}
+
+/// Close tab `tab_id` in profile `dir`.
+pub fn close_tab(dir: &str, tab_id: &str) -> Result<std::sync::mpsc::Receiver<Answer>, String> {
+    let tab: i64 = tab_id.parse().map_err(|_| "Invalid tab".to_string())?;
+    command(dir, serde_json::json!({"type": "close", "tabId": tab}))
+}
+
+/// Send `command` and wait for the answer, at most [`COMMAND_DEADLINE`].
+/// Only for background threads.
+fn call(dir: &str, command_json: serde_json::Value) -> Answer {
+    let rx = command(dir, command_json)?;
+    rx.recv_timeout(COMMAND_DEADLINE).unwrap_or_else(|_| Err("Chrome did not answer".into()))
+}
+
+/// What the YouTube shortcut and rows ask for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Playback {
+    /// Pause whatever plays in any profile; if nothing did, resume.
+    Toggle,
+    Pause,
+    Resume,
+}
+
+/// Pause or resume YouTube across profiles, on a thread of its own; the
+/// answer, a sentence for the log or a row, arrives on the channel. One at a
+/// time: a press while one runs is refused.
+pub fn playback(what: Playback, tab: Option<(String, String)>) -> std::sync::mpsc::Receiver<Result<String, String>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    if BUSY.swap(true, Ordering::AcqRel) {
+        let _ = tx.send(Err("Still pausing or resuming".into()));
+        return rx;
+    }
+    std::thread::spawn(move || {
+        let snap = snapshot();
+        let name = |dir: &str| snap.profiles.iter().find(|p| p.dir == dir).map_or(dir.to_string(), |p| p.name.clone());
+        let answer = (|| {
+            // One tab, from its row's actions.
+            if let Some((dir, id)) = &tab {
+                let tab_id: i64 = id.parse().map_err(|_| "Invalid tab".to_string())?;
+                let kind = if what == Playback::Resume { "resume" } else { "pause" };
+                call(dir, serde_json::json!({"type": kind, "tabId": tab_id}))?;
+                if kind == "pause" {
+                    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
+                }
+                return Ok(if kind == "pause" { "Paused".to_string() } else { "Playing".to_string() });
+            }
+            let mut dirs: Vec<String> = snap.profiles.iter().filter(|p| p.connected).map(|p| p.dir.clone()).collect();
+            if dirs.is_empty() {
+                return Err("No Chrome profile is connected".to_string());
+            }
+            dirs.sort();
+            let mut failures = Vec::new();
+            if what != Playback::Resume {
+                let mut paused = 0;
+                for dir in &dirs {
+                    match call(dir, serde_json::json!({"type": "pause"})) {
+                        Ok(data) => {
+                            let n = data.get("paused").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if n > 0 {
+                                paused += n;
+                                *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
+                            }
+                        }
+                        Err(e) => failures.push(format!("{}: {e}", name(dir))),
+                    }
+                }
+                if paused > 0 {
+                    return Ok(format!("Paused {paused} YouTube video{}", if paused == 1 { "" } else { "s" }));
+                }
+                if what == Playback::Pause {
+                    return if failures.is_empty() { Ok("Nothing was playing".into()) } else { Err(failures.join("; ")) };
+                }
+            }
+            // Resume where it was paused last, then anywhere.
+            let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut order: Vec<String> = last.iter().filter(|d| dirs.contains(d)).cloned().collect();
+            order.extend(dirs.iter().filter(|d| Some(*d) != last.as_ref()).cloned());
+            let mut reason = String::from("No YouTube video to play");
+            for dir in &order {
+                match call(dir, serde_json::json!({"type": "resume"})) {
+                    Ok(_) => {
+                        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
+                        return Ok(format!("Playing YouTube in {}", name(dir)));
+                    }
+                    Err(e) => reason = e,
+                }
+            }
+            Err(reason)
+        })();
+        BUSY.store(false, Ordering::Release);
+        match &answer {
+            Ok(said) => eprintln!("[rs] chrome playback: {said}"),
+            Err(e) => eprintln!("[rs] chrome playback failed: {e}"),
+        }
+        let _ = tx.send(answer);
+    });
+    rx
 }
 
 /// How an address is opened in a profile.
 pub enum Opened {
     /// Through that profile's extension; the answer comes on the channel.
-    Waiting(std::sync::mpsc::Receiver<Result<(), String>>),
+    Waiting(std::sync::mpsc::Receiver<Answer>),
     /// Chrome was started with the address; there is no answer to wait for.
     Launched,
 }

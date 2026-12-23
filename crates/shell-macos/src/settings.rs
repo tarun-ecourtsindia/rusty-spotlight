@@ -69,6 +69,12 @@ struct Controls {
     files_note: Option<Retained<NSTextField>>,
     brew_key: Option<Retained<NSButton>>,
     brew_note: Option<Retained<NSTextField>>,
+    chrome_key: Option<Retained<NSButton>>,
+    chrome_note: Option<Retained<NSTextField>>,
+    /// The Chrome profile web addresses open in, and the folders its items stand for.
+    chrome_profile: Option<Retained<NSPopUpButton>>,
+    chrome_dirs: Vec<String>,
+    chrome_status: Option<Retained<NSTextField>>,
     /// How long clipboard history keeps unpinned items.
     keep: Option<Retained<NSPopUpButton>>,
     search_files: Option<Retained<NSButton>>,
@@ -349,6 +355,20 @@ define_class!(
             start_recording(Some(Mode::Brew));
         }
 
+        #[unsafe(method(recordChrome:))]
+        fn record_chrome(&self, _sender: Option<&AnyObject>) {
+            start_recording(Some(Mode::Chrome));
+        }
+
+        #[unsafe(method(chromeProfileChanged:))]
+        fn chrome_profile_changed(&self, sender: &NSPopUpButton) {
+            let index = sender.indexOfSelectedItem();
+            let dir = CONTROLS.with_borrow(|c| usize::try_from(index).ok().and_then(|i| c.chrome_dirs.get(i).cloned()));
+            if let Some(dir) = dir {
+                save("chrome default_profile", || config::set_table_value("plugins.chrome", "default_profile", &config::quote(&dir)));
+            }
+        }
+
         #[unsafe(method(recordFiles:))]
         fn record_files(&self, _sender: Option<&AnyObject>) {
             start_recording(Some(Mode::Files));
@@ -596,6 +616,7 @@ fn mode_button(c: &Controls, mode: Mode) -> Option<&Retained<NSButton>> {
         Mode::Clipboard => c.clipboard.as_ref(),
         Mode::Files => c.files_key.as_ref(),
         Mode::Brew => c.brew_key.as_ref(),
+        Mode::Chrome => c.chrome_key.as_ref(),
     }
 }
 
@@ -604,6 +625,7 @@ fn mode_hint(mode: Mode) -> &'static str {
         Mode::Clipboard => CLIP_HINT,
         Mode::Files => FILES_HINT,
         Mode::Brew => BREW_HINT,
+        Mode::Chrome => CHROME_HINT,
     }
 }
 
@@ -693,6 +715,26 @@ const CLIP_HINT: &str = "Click to record a shortcut that opens the panel straigh
 
 const FILES_HINT: &str = "Click to record a shortcut that opens the panel straight into file search, with no “file” to type first.";
 
+const CHROME_HINT: &str = "Opens the panel on Chrome tabs and bookmarks only. Nothing typed lists every open tab; Shift-Return picks the profile; Command-Return searches Google.";
+
+/// One line per Chrome profile: what Rusty Spotlight sees of it.
+fn chrome_status_text() -> String {
+    let snap = crate::browser::snapshot();
+    if !crate::browser::running() {
+        return "Chrome tabs start with the app: turn the plugin on, then quit and reopen Rusty Spotlight.".into();
+    }
+    let mut lines: Vec<String> = snap
+        .profiles
+        .iter()
+        .map(|p| {
+            let state = if p.connected { format!("connected, {} tabs", p.tabs) } else { "bookmarks only (extension not connected)".to_string() };
+            format!("{} ({}): {state}, {} bookmarks", p.name, p.dir, p.bar_bookmarks)
+        })
+        .collect();
+    lines.sort();
+    lines.join("\n")
+}
+
 const BREW_HINT: &str = "Click to record a shortcut that opens the panel straight into Homebrew search, with no “brew” to type first.";
 
 fn note_mode(mode: Mode, text: &str, warning: bool) {
@@ -701,6 +743,7 @@ fn note_mode(mode: Mode, text: &str, warning: bool) {
             Mode::Clipboard => &c.clipboard_note,
             Mode::Files => &c.files_note,
             Mode::Brew => &c.brew_note,
+            Mode::Chrome => &c.chrome_note,
         };
         if let Some(note) = note {
             note.setStringValue(&ns(text));
@@ -965,6 +1008,16 @@ fn sync_from(config: &config::Config) {
             if let Some(i) = CURRENCIES.iter().position(|t| t.starts_with(&config.default_currency)) {
                 p.selectItemAtIndex(i as NSInteger);
             }
+        }
+        if let Some(p) = &c.chrome_profile {
+            let wanted = config.option("chrome", "default_profile").and_then(|v| v.as_str()).unwrap_or("Default");
+            if let Some(i) = c.chrome_dirs.iter().position(|d| d == wanted) {
+                p.selectItemAtIndex(i as NSInteger);
+            }
+            p.setEnabled(crate::plugins::is_on(config, "chrome"));
+        }
+        if let Some(status) = &c.chrome_status {
+            status.setStringValue(&ns(&chrome_status_text()));
         }
         PREVIEW.with_borrow(|t| {
             if let Some(t) = t {
@@ -1458,6 +1511,7 @@ fn plugin_symbol(id: &str) -> &'static str {
         "files" => "folder.fill",
         "clipboard" => "doc.on.clipboard.fill",
         "brew" => "shippingbox.fill",
+        "chrome" => "rectangle.stack.fill",
         "scripts" => "applescript.fill",
         "settings" => "gearshape.fill",
         _ => "puzzlepiece.extension.fill",
@@ -1653,6 +1707,29 @@ fn plugin_pane(index: usize, meta: &crate::plugins::Meta, mtm: MainThreadMarker)
             CONTROLS.with_borrow_mut(|c| {
                 c.brew_key = Some(brew_key);
                 c.brew_note = Some(brew_note);
+            });
+        }
+        "chrome" => {
+            let (chrome_key, chrome_note) = shortcut(&mut f, sel!(recordChrome:), CHROME_HINT);
+            let snap = crate::browser::snapshot();
+            let mut profiles: Vec<(String, String)> = snap.profiles.iter().map(|p| (format!("{} ({})", p.name, p.dir), p.dir.clone())).collect();
+            profiles.sort();
+            let titles: Vec<&str> = profiles.iter().map(|p| p.0.as_str()).collect();
+            let chosen = popup(&titles, sel!(chromeProfileChanged:), mtm);
+            f.row("Open sites in:", &chosen, 330.0, 26.0);
+            f.note("Web addresses, website keywords such as “gh rust” and Google searches open in this profile. Shift-Return picks another.");
+            let playback = crate::hotkey::playback_current().map_or("none".to_string(), |s| s.name);
+            f.row("YouTube:", &label(&format!("{playback} pauses every playing video, or resumes the last one. Change it with playback_hotkey under [plugins.chrome] in config.toml."), 12.0, true, mtm), PANE_W - PANE_LABEL_W - 42.0, 32.0);
+            f.gap(10.0);
+            let status = label(&chrome_status_text(), 12.0, true, mtm);
+            f.row("Profiles:", &status, PANE_W - PANE_LABEL_W - 42.0, 18.0 * snap.profiles.len().max(2) as f64);
+            f.note("The extension connects over 127.0.0.1 only. Bookmarks come from each profile's bookmark bar on disk.");
+            CONTROLS.with_borrow_mut(|c| {
+                c.chrome_key = Some(chrome_key);
+                c.chrome_note = Some(chrome_note);
+                c.chrome_profile = Some(chosen);
+                c.chrome_dirs = profiles.into_iter().map(|p| p.1).collect();
+                c.chrome_status = Some(status);
             });
         }
         "scripts" => script_pane(&mut f, mtm),

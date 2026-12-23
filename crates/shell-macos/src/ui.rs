@@ -44,6 +44,8 @@ const TEXT_X: f64 = 61.0;
 const MAX_ROWS: usize = 7;
 /// Most Chrome tabs and bookmarks listed for one query.
 const CHROME_ROWS: usize = 20;
+/// Most rows in Chrome mode (Control-Shift-Space).
+const CHROME_MODE_ROWS: usize = 80;
 const MAX_LIST_H: f64 = ROW_H * MAX_ROWS as f64;
 const LIST_PAD_TOP: f64 = 6.0;
 const LIST_PAD_BOTTOM: f64 = 8.0;
@@ -216,6 +218,7 @@ impl LauncherPanel {
             (Some("z"), false) => sel!(undo:),
             (Some("z"), true) => sel!(redo:),
             (Some("k"), false) => sel!(rsShowActions:),
+            (Some("\r"), false) => sel!(rsCommandReturn:),
             _ => return false,
         };
         let app = objc2_app_kit::NSApplication::sharedApplication(self.mtm());
@@ -356,7 +359,7 @@ enum Kind {
 
 /// A Chrome command sent from Return, waiting for the extension's answer.
 struct ChromeWait {
-    rx: std::sync::mpsc::Receiver<Result<(), String>>,
+    rx: std::sync::mpsc::Receiver<crate::browser::Answer>,
     deadline: std::time::Instant,
     /// The query it was asked under: typing something else drops it.
     query: String,
@@ -364,6 +367,8 @@ struct ChromeWait {
     fallback_url: Option<String>,
     /// (folded query, usage key) to learn once Chrome confirms.
     learn: Option<(String, String)>,
+    /// Keep the panel open on success (a tab was closed): list again.
+    stay: bool,
 }
 
 /// What a Command-K action does.
@@ -392,6 +397,18 @@ enum Act {
     KeepCard(scripts::Saved),
     /// Run a script whose Return keeps its card open instead.
     RunScript(scripts::Saved, String),
+    /// Close a Chrome tab; the list stays.
+    CloseTab { profile: String, tab: String },
+    /// Open an address in a new tab of this Chrome profile.
+    OpenIn { profile: String, url: String },
+    /// List the Chrome profiles to open this address in.
+    ChooseProfile(String),
+    /// Search again with this `@profile` word in front.
+    Scope(String),
+    /// Pause (or play) the video in one YouTube tab.
+    Video { profile: String, tab: String, play: bool },
+    /// Pause or resume YouTube across profiles.
+    Playback(crate::browser::Playback),
 }
 
 /// One presented row. Return, click and the completion all act on this, never
@@ -762,6 +779,11 @@ define_class!(
             self.toggle_actions();
         }
 
+        #[unsafe(method(rsCommandReturn:))]
+        fn rs_command_return(&self, _sender: Option<&AnyObject>) {
+            self.command_return();
+        }
+
         #[unsafe(method(rsAfterShow))]
         fn rs_after_show(&self) {
             self.after_show();
@@ -786,7 +808,16 @@ impl Controller {
             self.move_selection(1);
         } else if command == sel!(moveUp:) {
             self.move_selection(-1);
-        } else if command == sel!(insertNewline:) {
+        } else if command == sel!(insertNewline:) || command == sel!(insertLineBreak:) || command == sel!(insertNewlineIgnoringFieldEditor:) {
+            let shift = objc2_app_kit::NSApplication::sharedApplication(self.mtm())
+                .currentEvent()
+                .is_some_and(|e| e.modifierFlags().contains(NSEventModifierFlags::Shift));
+            if shift && self.shift_return() {
+                return true;
+            }
+            if command != sel!(insertNewline:) {
+                return false;
+            }
             self.activate();
         } else if command == sel!(cancelOperation:) {
             if !self.leave_actions() {
@@ -1136,6 +1167,7 @@ impl Controller {
             Some(Mode::Clipboard) => "Clipboard history",
             Some(Mode::Files) => "Files and folders",
             Some(Mode::Brew) => "Homebrew packages",
+            Some(Mode::Chrome) => "Chrome tabs and bookmarks",
         })));
         let t = std::time::Instant::now();
         if config::changed_since(s.config_modified.get()) {
@@ -1600,6 +1632,10 @@ impl Controller {
                 eprintln!("[rs] {error}");
             }
         }
+        let playback = if self.chrome_running() { s.config.borrow().playback_hotkey() } else { String::new() };
+        if let Err(error) = crate::hotkey::set_playback(&playback) {
+            eprintln!("[rs] {error}");
+        }
     }
 
     fn scan_apps(&self) -> Vec<Item> {
@@ -1654,6 +1690,22 @@ impl Controller {
             let selected = s.selected.get();
             s.rows.borrow().get(selected).map(|row| (selected, row.id.clone()))
         };
+        let rows = self.rows_for(&query);
+        let len = rows.len();
+        *s.rows.borrow_mut() = rows;
+        if let Some((previous, id)) = kept.as_ref() {
+            let index = s.rows.borrow().iter().position(|row| row.id == *id).unwrap_or(*previous);
+            s.selected.set(if len == 0 { 0 } else { index.min(len - 1) });
+        } else {
+            s.selected.set(0);
+        }
+        self.after_rows(kept.as_ref());
+    }
+
+    /// The rows for `query` in the current mode, as the panel would list them.
+    fn rows_for(&self, query: &str) -> Vec<Row> {
+        let s = self.ivars();
+        let query = query.to_string();
         let (search_files, clips) = {
             let plugins = s.plugins.borrow();
             (plugins.on("files"), plugins.on("clipboard"))
@@ -1670,7 +1722,10 @@ impl Controller {
         };
         let script = if mode.is_none() && s.plugins.borrow().on("scripts") { scripts::keyword(&query) } else { None };
         let quit = if mode.is_none() && s.plugins.borrow().on("apps") { apps::quit_query(&query) } else { None };
-        let rows = if let Some((force, filter)) = quit {
+        let rows = if mode == Some(Mode::Chrome) {
+            self.cancel_files();
+            self.chrome_mode_rows(&query)
+        } else if let Some((force, filter)) = quit {
             self.cancel_files();
             quit_rows(force, &filter)
         } else if let Some(filter) = script {
@@ -1695,19 +1750,16 @@ impl Controller {
             self.cancel_files();
             self.app_rows(&query)
         };
-        let rows = within_budget(self.with_card(rows));
-        let len = rows.len();
-        *s.rows.borrow_mut() = rows;
-        if let Some((previous, id)) = kept.as_ref() {
-            let index = s.rows.borrow().iter().position(|row| row.id == *id).unwrap_or(*previous);
-            s.selected.set(if len == 0 { 0 } else { index.min(len - 1) });
-        } else {
-            s.selected.set(0);
-        }
+        within_budget(self.with_card(rows))
+    }
+
+    /// Selection fix-ups once `rows` holds a fresh list.
+    fn after_rows(&self, kept: Option<&(usize, String)>) {
+        let s = self.ivars();
         // A line of explanation above results (a brew job's progress or banner)
         // is not what Return should land on by default, though the user can
         // arrow up to select it.
-        let kept_status = kept.as_ref().is_some_and(|(_, id)| id == "brew:job" || id == "brew:done");
+        let kept_status = kept.is_some_and(|(_, id)| id == "brew:job" || id == "brew:done");
         if !kept_status {
             let rows = s.rows.borrow();
             let is_banner = |r: &Row| matches!(r.kind, Kind::Hint | Kind::BrewJob | Kind::BrewDone { .. });
@@ -1839,6 +1891,17 @@ impl Controller {
                     rows.retain(|other| other.id != row.id);
                     rows.insert(0, row);
                 }
+            }
+        }
+        // "pause" or "play" for YouTube comes first.
+        for row in self.playback_rows(&fold(trimmed)).into_iter().rev() {
+            rows.insert(0, row);
+        }
+        // Nothing at all matched: offer Google, in Chrome.
+        if rows.is_empty() && trimmed.chars().count() >= 2 && self.chrome_running() {
+            let snap = crate::browser::snapshot();
+            if let Ok((cleaned, scope)) = launcher_core::browser::parse_scope(trimmed, &snap.core_profiles()) {
+                rows.extend(self.google_row(&cleaned, scope.as_deref()));
             }
         }
         rows
@@ -3162,9 +3225,9 @@ impl Controller {
     /// named exactly, a prefix under app prefixes, and so on. Up to
     /// [`CHROME_ROWS`]; the list scrolls to reach them all.
     fn chrome_rows(&self, query: &str) -> Vec<(u8, Row)> {
-        use launcher_core::browser::{Band, EntryKind, SearchOptions, host_of, parse_scope, search};
+        use launcher_core::browser::{Band, SearchOptions, parse_scope, search};
         let s = self.ivars();
-        if query.trim().chars().count() < 2 || !s.plugins.borrow().on("chrome") || !crate::browser::running() {
+        if query.trim().chars().count() < 2 || !self.chrome_running() {
             return Vec::new();
         }
         let snap = crate::browser::snapshot();
@@ -3181,35 +3244,226 @@ impl Controller {
         hits.into_iter()
             .filter(|hit| loose_ok || matches!(hit.band, Band::Exact | Band::Prefix))
             .map(|hit| {
-                let e = &snap.entries[hit.index];
                 let place = match hit.band {
                     Band::Exact => 5,
                     Band::Prefix => 25,
                     Band::Substring => 35,
                     Band::Typo => 55,
                 };
-                let profile = snap.profiles.iter().find(|p| p.dir == e.profile).map_or(e.profile.as_str(), |p| p.name.as_str());
-                let host = host_of(&e.url).unwrap_or_default();
-                let (what, prefix, tab) = match e.kind {
-                    EntryKind::Tab => ("Tab", "tab", Some(e.id.clone())),
-                    EntryKind::Bookmark => ("Bookmark", "bm", None),
-                };
-                let title = if e.title.trim().is_empty() { host.clone() } else { e.title.clone() };
-                let row = Row {
-                    id: format!("{prefix}:{}:{}", e.profile, e.id),
-                    title,
-                    subtitle: Some(format!("{what} · {profile} · {host}")),
-                    kind: Kind::Chrome {
-                        profile: e.profile.clone(),
-                        tab,
-                        url: e.url.clone(),
-                        learn: e.learn_key(),
-                        asked: asked.clone(),
-                    },
-                };
-                (place, row)
+                (place, chrome_row(&snap, &snap.entries[hit.index], &asked))
             })
             .collect()
+    }
+
+    fn chrome_running(&self) -> bool {
+        self.ivars().plugins.borrow().on("chrome") && crate::browser::running()
+    }
+
+    /// Control-Shift-Space: tabs and bookmarks only. Nothing typed lists the
+    /// open tabs, profile by profile; anything typed searches with no length
+    /// minimum, and a Google row comes last.
+    fn chrome_mode_rows(&self, query: &str) -> Vec<Row> {
+        use launcher_core::browser::{EntryKind, ScopeError, SearchOptions, parse_scope, search};
+        if !self.chrome_running() {
+            return vec![hint("chrome:off", "Chrome tabs are off: turn on the Chrome plugin in Settings, then restart")];
+        }
+        let snap = crate::browser::snapshot();
+        let profiles = snap.core_profiles();
+        let (cleaned, scope) = match parse_scope(query, &profiles) {
+            Ok(parsed) => parsed,
+            Err(ScopeError::Unknown(word)) => return vec![hint("chrome:scope", &format!("No Chrome profile is called {word}"))],
+            Err(ScopeError::Ambiguous(word)) => return vec![hint("chrome:scope", &format!("{word} names more than one profile: use its folder, such as @Profile-2"))],
+        };
+        let asked = fold(&cleaned);
+        let mut rows: Vec<Row> = self.playback_rows(&asked);
+        if asked.is_empty() {
+            let name = |dir: &str| snap.profiles.iter().find(|p| p.dir == dir).map_or(dir.to_string(), |p| p.name.clone());
+            let mut tabs: Vec<&launcher_core::browser::Entry> =
+                snap.entries.iter().filter(|e| e.kind == EntryKind::Tab && scope.as_deref().is_none_or(|d| e.profile == d)).collect();
+            tabs.sort_by_cached_key(|e| (name(&e.profile), e.profile.clone()));
+            rows.extend(tabs.into_iter().take(CHROME_MODE_ROWS).map(|e| chrome_row(&snap, e, "")));
+            if rows.is_empty() {
+                rows.push(hint("chrome:none", "No open tabs: is the Rusty Spotlight extension on in Chrome?"));
+            }
+            return rows;
+        }
+        let options = SearchOptions { scope: scope.as_deref(), hide_open_bookmarks: true, limit: CHROME_MODE_ROWS };
+        let hits = search(&cleaned, &snap.entries, &profiles, &self.ivars().usage.borrow(), now(), &options);
+        rows.extend(hits.iter().map(|hit| chrome_row(&snap, &snap.entries[hit.index], &asked)));
+        rows.extend(self.google_row(&cleaned, scope.as_deref()));
+        rows
+    }
+
+    /// "Search Google for …", in the `@profile` named or the default one.
+    fn google_row(&self, cleaned: &str, scope: Option<&str>) -> Option<Row> {
+        let text = cleaned.trim();
+        if text.is_empty() || !self.chrome_running() {
+            return None;
+        }
+        let dir = match scope {
+            Some(dir) => dir.to_string(),
+            None => self.default_chrome_profile()?,
+        };
+        let snap = crate::browser::snapshot();
+        let profile = snap.profiles.iter().find(|p| p.dir == dir).map_or(dir.clone(), |p| p.name.clone());
+        Some(Row {
+            id: "chrome:google".into(),
+            title: format!("Search Google for “{text}”"),
+            subtitle: Some(format!("Google · {profile}")),
+            kind: Kind::Chrome { profile: dir, tab: None, url: launcher_core::browser::google_url(text), learn: String::new(), asked: String::new() },
+        })
+    }
+
+    /// "pause" and "play" (or "resume"), alone or with "youtube".
+    fn playback_rows(&self, asked: &str) -> Vec<Row> {
+        use crate::browser::Playback;
+        if !self.chrome_running() {
+            return Vec::new();
+        }
+        let word = asked.trim_start_matches("youtube ").trim_end_matches(" youtube");
+        let (what, title, symbol) = match word {
+            "pause" => (Playback::Pause, "Pause YouTube", "pause.fill"),
+            "play" | "resume" => (Playback::Resume, "Resume YouTube", "play.fill"),
+            _ => return Vec::new(),
+        };
+        let shortcut = crate::hotkey::playback_current().map(|s| format!("Every profile · {}", s.name)).unwrap_or_else(|| "Every profile".into());
+        vec![Row { id: format!("chrome:{word}"), title: title.into(), subtitle: Some(shortcut), kind: Kind::Action { act: Act::Playback(what), symbol } }]
+    }
+
+    fn default_chrome_profile(&self) -> Option<String> {
+        let config = self.ivars().config.borrow();
+        let wanted = config.option("chrome", "default_profile").and_then(|v| v.as_str()).unwrap_or("Default");
+        crate::browser::default_profile(wanted)
+    }
+
+    /// Shift-Return, or Command-K's New Tab In…: one row per Chrome profile.
+    fn choose_profile(&self, url: &str) {
+        let s = self.ivars();
+        let snap = crate::browser::snapshot();
+        let default = self.default_chrome_profile();
+        let mut profiles: Vec<&crate::browser::ProfileInfo> = snap.profiles.iter().collect();
+        profiles.sort_by(|a, b| a.name.cmp(&b.name).then(a.dir.cmp(&b.dir)));
+        let list: Vec<Row> = profiles
+            .iter()
+            .enumerate()
+            .map(|(n, p)| {
+                let mut notes = vec![p.dir.clone()];
+                if default.as_deref() == Some(p.dir.as_str()) {
+                    notes.push("default".into());
+                }
+                if !p.connected {
+                    notes.push("starts Chrome in it".into());
+                }
+                Row {
+                    id: format!("action:{n}"),
+                    title: format!("Open in {}", p.name),
+                    subtitle: Some(notes.join(" · ")),
+                    kind: Kind::Action { act: Act::OpenIn { profile: p.dir.clone(), url: url.to_string() }, symbol: "person.crop.circle" },
+                }
+            })
+            .collect();
+        if list.is_empty() {
+            return;
+        }
+        // From Command-K the results it replaced stay saved; from Return, save them now.
+        let previous = s.rows.replace(list);
+        if s.actions.borrow().is_none() {
+            let selected = s.selected.get();
+            *s.actions.borrow_mut() = Some((previous, selected));
+        }
+        s.selected.set(0);
+        self.show_rows();
+    }
+
+    /// Open `url` in profile `dir`, hiding once Chrome confirms.
+    fn open_chrome_url(&self, dir: &str, url: &str, learn: Option<(String, String)>) {
+        if self.ivars().chrome_wait.borrow().is_some() {
+            return;
+        }
+        match crate::browser::open_in_profile(dir, url) {
+            Ok(crate::browser::Opened::Waiting(rx)) => self.wait_for_chrome(rx, None, learn, false),
+            Ok(crate::browser::Opened::Launched) => {
+                self.learn_chrome(learn);
+                self.dismiss();
+            }
+            Err(e) => self.show_chrome_error(&e),
+        }
+    }
+
+    /// Shift-Return on a bookmark, tab or web address: pick the profile.
+    fn shift_return(&self) -> bool {
+        let s = self.ivars();
+        let row = s.rows.borrow().get(s.selected.get()).cloned();
+        let url = match row.map(|r| r.kind) {
+            Some(Kind::Chrome { url, .. }) => url,
+            Some(Kind::Link { url }) if launcher_core::browser::website_url(&url).as_deref() == Some(url.as_str()) => url,
+            _ => return false,
+        };
+        if !self.chrome_running() {
+            return false;
+        }
+        event_log("shift-return: choosing a Chrome profile");
+        self.choose_profile(&url);
+        true
+    }
+
+    /// Command-Return: search Google for what was typed.
+    fn command_return(&self) {
+        use launcher_core::browser::parse_scope;
+        let query = self.ivars().query.borrow().clone();
+        let snap = crate::browser::snapshot();
+        let Ok((cleaned, scope)) = parse_scope(&query, &snap.core_profiles()) else { return };
+        if let Some(Row { kind: Kind::Chrome { profile, url, .. }, .. }) = self.google_row(&cleaned, scope.as_deref()) {
+            self.open_chrome_url(&profile, &url, None);
+        }
+    }
+
+    /// Called often by the main thread: list again when Chrome's tabs
+    /// changed and the panel shows Chrome rows.
+    pub fn chrome_refresh(&self) {
+        thread_local!(static SEEN: Cell<u64> = const { Cell::new(0) });
+        let revision = crate::browser::revision();
+        if SEEN.replace(revision) == revision {
+            return;
+        }
+        let s = self.ivars();
+        let showing = s.mode.get() == Some(Mode::Chrome) || s.rows.borrow().iter().any(is_chrome);
+        if s.panel.isVisible() && showing && s.actions.borrow().is_none() && s.chrome_wait.borrow().is_none() {
+            self.present_inner(false);
+        }
+    }
+
+    /// `rusty-spotlight --rows [chrome:]<query>`: what the panel would list,
+    /// without touching what it shows.
+    pub fn describe_rows(&self, line: &str) -> String {
+        let s = self.ivars();
+        let (mode, query) = match line.strip_prefix("chrome:") {
+            Some(rest) => (Some(Mode::Chrome), rest),
+            None => (None, line),
+        };
+        let saved = s.mode.replace(mode);
+        let started = std::time::Instant::now();
+        let rows = self.rows_for(query);
+        let micros = started.elapsed().as_secs_f64() * 1e6;
+        s.mode.set(saved);
+        let mut out = String::new();
+        for row in &rows {
+            let what = match &row.kind {
+                Kind::App { .. } => "app",
+                Kind::Chrome { tab: Some(_), .. } => "tab",
+                Kind::Chrome { .. } if row.id == "chrome:google" => "google",
+                Kind::Chrome { .. } => "bookmark",
+                Kind::Setting { .. } => "setting",
+                Kind::File { .. } => "file",
+                Kind::Link { .. } => "link",
+                Kind::Hint => "hint",
+                Kind::Action { .. } => "action",
+                _ => "other",
+            };
+            out.push_str(&format!("{what}\t{}\t{}\n", row.title, row.subtitle.as_deref().unwrap_or("")));
+        }
+        out.push_str(&format!("{} rows in {micros:.0} µs\n", rows.len()));
+        out
     }
 
     /// The Chrome profile a web address opens in, when the Chrome plugin is
@@ -3230,11 +3484,11 @@ impl Controller {
 
     /// Hold the panel until Chrome answers: it hides on success, and says
     /// why on failure (the tab was closed, the profile went away).
-    fn wait_for_chrome(&self, rx: std::sync::mpsc::Receiver<Result<(), String>>, fallback_url: Option<String>, learn: Option<(String, String)>) {
+    fn wait_for_chrome(&self, rx: std::sync::mpsc::Receiver<crate::browser::Answer>, fallback_url: Option<String>, learn: Option<(String, String)>, stay: bool) {
         let s = self.ivars();
         let query = s.query.borrow().clone();
         let deadline = std::time::Instant::now() + crate::browser::COMMAND_DEADLINE;
-        *s.chrome_wait.borrow_mut() = Some(ChromeWait { rx, deadline, query, fallback_url, learn });
+        *s.chrome_wait.borrow_mut() = Some(ChromeWait { rx, deadline, query, fallback_url, learn, stay });
         if s.chrome_timer.borrow().is_none() {
             let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(0.02, self, sel!(chromeTick:), None, true) };
             *s.chrome_timer.borrow_mut() = Some(timer);
@@ -3268,11 +3522,15 @@ impl Controller {
                 }
             }
         };
-        let (fallback, learn) = s.chrome_wait.borrow_mut().as_mut().map(|w| (w.fallback_url.take(), w.learn.take())).unwrap_or_default();
+        let (fallback, learn, stay) = s.chrome_wait.borrow_mut().as_mut().map(|w| (w.fallback_url.take(), w.learn.take(), w.stay)).unwrap_or_default();
         self.stop_chrome_wait();
         match outcome {
             None => {}
-            Some(Ok(())) => {
+            Some(Ok(_)) if stay => {
+                self.leave_actions();
+                self.present_inner(false);
+            }
+            Some(Ok(_)) => {
                 self.learn_chrome(learn);
                 self.dismiss();
                 switch_to_running_app(crate::browser::CHROME_APP);
@@ -3610,7 +3868,29 @@ impl Controller {
                     add(format!("Force Quit {}", row.title), Act::Quit { path: row.id.clone(), force: true }, "exclamationmark.octagon");
                 }
             }
-            Kind::Link { url } | Kind::Chrome { url, .. } => add("Copy Link".into(), Act::Copy(url.clone()), "link"),
+            Kind::Link { url } => {
+                add("Copy Link".into(), Act::Copy(url.clone()), "link");
+                if launcher_core::browser::website_url(url).as_deref() == Some(url.as_str()) && self.chrome_running() {
+                    add("Open in Chrome Profile…".into(), Act::ChooseProfile(url.clone()), "person.crop.circle");
+                }
+            }
+            Kind::Chrome { profile, tab, url, .. } => {
+                add("Copy Link".into(), Act::Copy(url.clone()), "link");
+                if let Some(tab) = tab {
+                    add("Close Tab".into(), Act::CloseTab { profile: profile.clone(), tab: tab.clone() }, "xmark.square");
+                    if launcher_core::browser::host_of(url).is_some_and(|h| h == "youtube.com" || h.ends_with(".youtube.com")) {
+                        add("Pause Video".into(), Act::Video { profile: profile.clone(), tab: tab.clone(), play: false }, "pause.fill");
+                        add("Play Video".into(), Act::Video { profile: profile.clone(), tab: tab.clone(), play: true }, "play.fill");
+                    }
+                }
+                add("New Tab In…".into(), Act::ChooseProfile(url.clone()), "person.crop.circle");
+                let snap = crate::browser::snapshot();
+                let profiles = snap.core_profiles();
+                if let Some(token) = launcher_core::browser::scope_token(profile, &profiles) {
+                    let name = snap.profiles.iter().find(|p| p.dir == *profile).map_or(profile.clone(), |p| p.name.clone());
+                    add(format!("Only {name}"), Act::Scope(token), "line.3.horizontal.decrease.circle");
+                }
+            }
             Kind::Value { copy, expression, .. } if !copy.is_empty() => {
                 let joined = format!("{expression}{} {}", if row.id == "time" { ":" } else { " =" }, row.title);
                 add(format!("Copy “{joined}”"), Act::Copy(joined), "doc.on.doc");
@@ -3862,6 +4142,41 @@ impl Controller {
                 self.dismiss();
                 crate::settings::reveal_script(self, alias);
             }
+            Act::CloseTab { profile, tab } => {
+                if s.chrome_wait.borrow().is_some() {
+                    return;
+                }
+                match crate::browser::close_tab(profile, tab) {
+                    Ok(rx) => self.wait_for_chrome(rx, None, None, true),
+                    Err(e) => {
+                        self.leave_actions();
+                        self.show_chrome_error(&e);
+                    }
+                }
+            }
+            Act::OpenIn { profile, url } => self.open_chrome_url(profile, url, None),
+            Act::ChooseProfile(url) => self.choose_profile(url),
+            Act::Scope(token) => {
+                self.leave_actions();
+                // The word goes in front of what was typed, without any other @word.
+                let typed = s.query.borrow().split_whitespace().filter(|w| !w.starts_with('@')).collect::<Vec<_>>().join(" ");
+                let text = format!("{token} {typed}");
+                s.field.setStringValue(&ns(&text));
+                if let Some(editor) = s.field.currentEditor() {
+                    editor.setSelectedRange(objc2_foundation::NSRange::new(ns(&text).length(), 0));
+                }
+                *s.query.borrow_mut() = text;
+                self.present();
+            }
+            Act::Video { profile, tab, play } => {
+                self.dismiss();
+                let what = if *play { crate::browser::Playback::Resume } else { crate::browser::Playback::Pause };
+                let _ = crate::browser::playback(what, Some((profile.clone(), tab.clone())));
+            }
+            Act::Playback(what) => {
+                self.dismiss();
+                let _ = crate::browser::playback(*what, None);
+            }
             Act::DeleteScript(saved) => {
                 scripts::delete(saved);
                 if let Some(named) = saved.card.as_deref() {
@@ -4082,7 +4397,7 @@ impl Controller {
                         return;
                     }
                     match crate::browser::open_in_profile(&dir, url) {
-                        Ok(crate::browser::Opened::Waiting(rx)) => return self.wait_for_chrome(rx, Some(url.clone()), None),
+                        Ok(crate::browser::Opened::Waiting(rx)) => return self.wait_for_chrome(rx, Some(url.clone()), None, false),
                         Ok(crate::browser::Opened::Launched) => {
                             self.dismiss();
                             return;
@@ -4098,13 +4413,13 @@ impl Controller {
                 if s.chrome_wait.borrow().is_some() {
                     return; // already sent; a second Return does nothing
                 }
-                let learned = Some((asked.clone(), learn.clone()));
+                let learned = (!learn.is_empty()).then(|| (asked.clone(), learn.clone()));
                 let sent = match tab {
                     Some(tab) => crate::browser::activate_tab(profile, tab).map(crate::browser::Opened::Waiting),
                     None => crate::browser::open_in_profile(profile, url),
                 };
                 match sent {
-                    Ok(crate::browser::Opened::Waiting(rx)) => self.wait_for_chrome(rx, None, learned),
+                    Ok(crate::browser::Opened::Waiting(rx)) => self.wait_for_chrome(rx, None, learned, false),
                     Ok(crate::browser::Opened::Launched) => {
                         self.learn_chrome(learned);
                         self.dismiss();
@@ -4348,6 +4663,7 @@ impl Controller {
                     Kind::Hint if row.id == "script:none" => "applescript",
                     Kind::Notice { .. } => "exclamationmark.triangle",
                     Kind::Clip { .. } => "doc.on.clipboard",
+                    Kind::Chrome { .. } if row.id == "chrome:google" => "magnifyingglass",
                     Kind::Chrome { .. } => "bookmark",
                     Kind::Brew { outdated: true, .. } => "arrow.up.circle.fill",
                     Kind::Brew { pinned: true, .. } => "pin.fill",
@@ -5085,17 +5401,35 @@ fn within_budget(mut rows: Vec<Row>) -> Vec<Row> {
     let scrollable = rows.first().is_some_and(|row| {
         matches!(row.kind, Kind::Clip { .. } | Kind::Action { .. }) || row.id.starts_with("brew:")
     });
-    if scrollable {
+    // With Chrome rows the list scrolls, so nothing ranked under them is lost.
+    if scrollable || rows.iter().any(is_chrome) {
         return rows;
     }
-    // Every Chrome row stays, and the list scrolls to
-    // reach them; other rows still stop where the panel ends.
     let mut height = 0.0;
     rows.retain(|row| {
         height += row.height();
-        height <= MAX_LIST_H || is_chrome(row)
+        height <= MAX_LIST_H
     });
     rows
+}
+
+/// One Chrome tab or bookmark as a row. `asked` is the folded query it
+/// matched, for learning.
+fn chrome_row(snap: &crate::browser::Snapshot, e: &launcher_core::browser::Entry, asked: &str) -> Row {
+    use launcher_core::browser::{EntryKind, host_of};
+    let profile = snap.profiles.iter().find(|p| p.dir == e.profile).map_or(e.profile.as_str(), |p| p.name.as_str());
+    let host = host_of(&e.url).unwrap_or_default();
+    let (what, prefix, tab) = match e.kind {
+        EntryKind::Tab => ("Tab", "tab", Some(e.id.clone())),
+        EntryKind::Bookmark => ("Bookmark", "bm", None),
+    };
+    let title = if e.title.trim().is_empty() { host.clone() } else { e.title.clone() };
+    Row {
+        id: format!("{prefix}:{}:{}", e.profile, e.id),
+        title,
+        subtitle: Some(format!("{what} · {profile} · {host}")),
+        kind: Kind::Chrome { profile: e.profile.clone(), tab, url: e.url.clone(), learn: e.learn_key(), asked: asked.to_string() },
+    }
 }
 
 fn is_chrome(row: &Row) -> bool {
@@ -5301,15 +5635,17 @@ mod tests {
         let other_rows = (0..9).map(|_| hint("other", "Other result")).collect();
         assert_eq!(within_budget(other_rows).len(), 7);
 
-        // Ten Gmail tabs across profiles all stay, past the 7 rows on screen.
+        // Ten Gmail tabs across profiles all stay, past the 7 rows on screen,
+        // and so does a row ranked under them.
         let tab = |n: usize| Row {
             id: format!("tab:Default:{n}"),
             title: "Inbox".into(),
             subtitle: None,
             kind: Kind::Chrome { profile: "Default".into(), tab: Some(n.to_string()), url: "https://mail.google.com/".into(), learn: String::new(), asked: "gmail".into() },
         };
-        let chrome_rows: Vec<Row> = (0..10).map(tab).collect();
-        assert_eq!(within_budget(chrome_rows).len(), 10);
+        let mut chrome_rows: Vec<Row> = (0..10).map(tab).collect();
+        chrome_rows.push(hint("other", "A fuzzy app"));
+        assert_eq!(within_budget(chrome_rows).len(), 11);
     }
 
     #[test]

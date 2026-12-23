@@ -1,6 +1,7 @@
 // Keep one WebSocket open to Rusty Spotlight, send this profile's
 // normal-window tabs whenever they change, and carry out what Rusty asks:
-// switch to a tab, open an address, reload this extension. Plain MV3, no build.
+// switch to or close a tab, open an address, pause or resume YouTube, reload
+// this extension. Plain MV3, no build.
 
 const ADDRESS = 'ws://127.0.0.1:47321/chrome';
 let socket;
@@ -36,13 +37,78 @@ function safeAddress(text) {
   } catch { return false; }
 }
 
+// Runs inside a YouTube page, serialised by Chrome: keep it self-contained.
+async function controlYouTubeVideo(action) {
+  const video = document.querySelector('video');
+  if (!video) return {success: false, error: 'No video found in this YouTube tab'};
+  if (action === 'getState') return {success: true, isPlaying: !video.paused && !video.ended};
+  if (action === 'pause') video.pause();
+  else {
+    try { await video.play(); } catch (error) { return {success: false, error: String(error?.message || error)}; }
+  }
+  return {success: true};
+}
+
+let lastPlayed;
+
+async function youtubeTabs() {
+  return (await chrome.tabs.query({url: '*://*.youtube.com/*'})).filter(tab => !tab.incognito && tab.id !== undefined);
+}
+
+async function video(tabId, action) {
+  const [frame] = await chrome.scripting.executeScript({target: {tabId}, func: controlYouTubeVideo, args: [action]});
+  const reply = frame?.result;
+  if (!reply?.success) throw new Error(reply?.error || 'YouTube did not answer');
+  return reply;
+}
+
+// Pause every playing video in this profile (or only `tabId`); answers how many.
+async function pause(tabId) {
+  const tabs = (await youtubeTabs()).filter(tab => tabId === undefined || tab.id === tabId);
+  let paused = 0;
+  for (const tab of tabs) {
+    const state = await video(tab.id, 'getState').catch(() => null);
+    if (state?.isPlaying) {
+      await video(tab.id, 'pause');
+      lastPlayed = tab.id;
+      paused++;
+    }
+  }
+  return {paused};
+}
+
+// Play `tabId`, else the video paused last, else the active one, else any.
+async function resume(tabId) {
+  const tabs = await youtubeTabs();
+  const order = tabId !== undefined ? [tabId] : [...new Set([
+    ...tabs.filter(tab => tab.id === lastPlayed).map(tab => tab.id),
+    ...tabs.filter(tab => tab.active).map(tab => tab.id),
+    ...tabs.map(tab => tab.id),
+  ])];
+  let reason = 'No YouTube video to play';
+  for (const id of order) {
+    try {
+      await video(id, 'play');
+      lastPlayed = id;
+      return {resumed: 1};
+    } catch (error) { reason = String(error?.message || error); }
+  }
+  throw new Error(reason);
+}
+
 async function perform(message) {
+  if (message.type === 'close') {
+    await chrome.tabs.remove(message.tabId);
+    return {};
+  }
+  if (message.type === 'pause') return pause(message.tabId);
+  if (message.type === 'resume') return resume(message.tabId);
   if (message.type === 'activate') {
     const tab = await chrome.tabs.get(message.tabId);
     if (tab.incognito) throw new Error('Private tabs are not used');
     await chrome.tabs.update(tab.id, {active: true});
     await chrome.windows.update(tab.windowId, {focused: true});
-    return;
+    return {};
   }
   if (!safeAddress(message.url)) throw new Error('Only http and https addresses open');
   const windows = await chrome.windows.getAll({windowTypes: ['normal']});
@@ -53,6 +119,7 @@ async function perform(message) {
   } else {
     await chrome.windows.create({url: message.url, focused: true});
   }
+  return {};
 }
 
 function connect() {
@@ -69,9 +136,9 @@ function connect() {
     const message = JSON.parse(event.data);
     if (message.type === 'ping') current.send('{"type":"pong"}');
     else if (message.type === 'reload') chrome.runtime.reload();
-    else if (message.type === 'activate' || message.type === 'open') {
+    else if (['activate', 'open', 'close', 'pause', 'resume'].includes(message.type)) {
       perform(message)
-        .then(() => ({ok: true}), error => ({ok: false, error: String(error?.message || error)}))
+        .then(data => ({ok: true, data}), error => ({ok: false, error: String(error?.message || error)}))
         .then(reply => current.send(JSON.stringify({type: 'result', id: message.id, ...reply})));
     }
   };

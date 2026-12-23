@@ -55,8 +55,16 @@ impl Config {
 
     /// `[plugins.<id>] hotkey`: opens the panel straight into that plugin
     /// (clipboard history, file search). Empty: none.
+    /// Chrome's is Control-Shift-Space unless set (TabMaster's shortcut).
     pub fn plugin_hotkey(&self, id: &str) -> String {
-        self.option(id, "hotkey").and_then(|v| v.as_str()).unwrap_or("").to_string()
+        let default = if id == "chrome" { "ctrl+shift+space" } else { "" };
+        self.option(id, "hotkey").and_then(|v| v.as_str()).unwrap_or(default).to_string()
+    }
+
+    /// `[plugins.chrome] playback_hotkey`: pauses or resumes YouTube.
+    /// Control-Shift-Z unless set; empty: none.
+    pub fn playback_hotkey(&self) -> String {
+        self.option("chrome", "playback_hotkey").and_then(|v| v.as_str()).unwrap_or("ctrl+shift+z").to_string()
     }
 
     /// `[plugins.clipboard] keep_days`: unpinned items older than this are

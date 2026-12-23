@@ -53,12 +53,32 @@ thread_local! {
 pub(crate) enum Wake {
     /// A second copy was started: show the panel instead.
     Show,
+    /// `--rows <query>`: what the panel would list, answered on the channel.
+    Rows(String, std::sync::mpsc::Sender<String>),
 }
 
 fn diagnostics(args: &[String]) -> bool {
     if args.len() >= 2 && args[1] == "--chrome-status" {
         // rusty-spotlight --chrome-status   what the Chrome connection last reported
         browser::print_status();
+        return true;
+    }
+    if args.len() >= 2 && args[1] == "--rows" {
+        // rusty-spotlight --rows [chrome:]<query>   the rows the panel would list
+        let query = args[2..].join(" ");
+        match instance::ask(&format!("rows {query}")) {
+            Some(answer) => print!("{answer}"),
+            None => eprintln!("Rusty Spotlight is not running, or is an older build"),
+        }
+        return true;
+    }
+    if args.len() >= 2 && args[1] == "--playback" {
+        // rusty-spotlight --playback [toggle|pause|resume]   YouTube, as Control-Shift-Z does
+        let what = args.get(2).map_or("toggle", String::as_str);
+        match instance::ask(&format!("playback {what}")) {
+            Some(answer) => print!("{answer}"),
+            None => eprintln!("Rusty Spotlight is not running, or is an older build"),
+        }
         return true;
     }
     if args.len() >= 2 && args[1] == "--tabs" {
@@ -188,6 +208,11 @@ pub(crate) fn panel_hidden() {
     }
 }
 
+/// Control-Shift-Z: pause YouTube in every profile, or resume the last one.
+fn toggle_playback() {
+    let _ = browser::playback(browser::Playback::Toggle, None);
+}
+
 fn show_mode(mode: hotkey::Mode) {
     let controller = CONTROLLER.with_borrow(|c| c.clone());
     if let Some(controller) = controller {
@@ -234,7 +259,7 @@ fn main() {
     // Hotkey. A failure here must leave the app usable from the menu bar (FR-1).
     // RS_HOTKEY overrides the configuration file, for testing.
     let wanted = std::env::var("RS_HOTKEY").unwrap_or_else(|_| config::load(None).config.hotkey);
-    hotkey::init(&wanted, toggle_panel, show_mode);
+    hotkey::init(&wanted, toggle_panel, show_mode, toggle_playback);
     for mode in hotkey::Mode::ALL {
         if let Err(e) = hotkey::set_mode(mode, &controller.mode_hotkey(mode)) {
             eprintln!("[rs] {e}");
@@ -268,7 +293,15 @@ fn main() {
                         controller.show();
                     }
                 }
+                Wake::Rows(query, reply) => {
+                    let controller = CONTROLLER.with_borrow(|c| c.clone());
+                    let _ = reply.send(controller.map(|c| c.describe_rows(&query)).unwrap_or_default());
+                }
             }
+        }
+        let controller = CONTROLLER.with_borrow(|c| c.clone());
+        if let Some(controller) = controller {
+            controller.chrome_refresh();
         }
     });
     let _wake_timer = unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.25, true, &block) };
@@ -284,6 +317,10 @@ fn main() {
             allowed.push(browser::SPIKE_EXTENSION_ID.to_string());
         }
         browser::start(port, allowed);
+        // Shortcuts were set before the index ran; the YouTube one needs it.
+        if let Err(e) = hotkey::set_playback(&config.playback_hotkey()) {
+            eprintln!("[rs] {e}");
+        }
     }
     app.run();
 }
