@@ -12,6 +12,7 @@ mod apple_ai;
 mod apps;
 mod ask;
 mod brew;
+mod browser;
 mod cards;
 mod cardview;
 mod cardwindow;
@@ -19,6 +20,7 @@ mod clipboard;
 mod config;
 mod files;
 mod hotkey;
+mod instance;
 mod keytap;
 mod markdown;
 mod picker;
@@ -47,7 +49,18 @@ thread_local! {
     static CONTROLLER: RefCell<Option<Retained<Controller>>> = const { RefCell::new(None) };
 }
 
+/// Work another thread hands to the main thread.
+pub(crate) enum Wake {
+    /// A second copy was started: show the panel instead.
+    Show,
+}
+
 fn diagnostics(args: &[String]) -> bool {
+    if args.len() >= 2 && args[1] == "--chrome-status" {
+        // rusty-spotlight --chrome-status   what the Chrome connection last reported
+        browser::print_status();
+        return true;
+    }
     // rusty-spotlight --apps            list the discovered apps
     // rusty-spotlight --rank <query>    show the ranked results for a query
     if args.len() >= 3 && args[1] == "--icon-colours" {
@@ -186,6 +199,17 @@ fn main() {
     if diagnostics(&args) {
         return;
     }
+    if args.get(1).map(String::as_str) != Some("--snapshot-settings") {
+        // One copy at a time: a second one shows the first one's panel and exits.
+        match instance::acquire() {
+            Some(lock) => std::mem::forget(lock),
+            None => {
+                eprintln!("[rs] already running; showing the running copy");
+                instance::forward_show();
+                return;
+            }
+        }
+    }
 
     let mtm = MainThreadMarker::new().expect("must start on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -220,7 +244,37 @@ fn main() {
             controller.rates_updated();
         }
     });
+    let config = controller.config();
     CONTROLLER.set(Some(controller));
     watch::start();
+
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel::<Wake>();
+    instance::listen(wake_tx);
+    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+        while let Ok(wake) = wake_rx.try_recv() {
+            match wake {
+                Wake::Show => {
+                    let controller = CONTROLLER.with_borrow(|c| c.clone());
+                    if let Some(controller) = controller {
+                        controller.show();
+                    }
+                }
+            }
+        }
+    });
+    let _wake_timer = unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.25, true, &block) };
+
+    if plugins::is_on(&config, "chrome") {
+        let port = config.option("chrome", "port").and_then(|v| v.as_integer()).and_then(|p| u16::try_from(p).ok()).unwrap_or(browser::DEFAULT_PORT);
+        let mut allowed: Vec<String> = config
+            .option("chrome", "extension_ids")
+            .and_then(|v| v.as_array())
+            .map(|list| list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        if allowed.is_empty() {
+            allowed.push(browser::SPIKE_EXTENSION_ID.to_string());
+        }
+        browser::start(port, allowed);
+    }
     app.run();
 }

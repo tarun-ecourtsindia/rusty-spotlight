@@ -49,7 +49,7 @@ impl Config {
         self.plugins.get(id).and_then(|p| p.enabled).unwrap_or(default)
     }
 
-    fn option(&self, id: &str, key: &str) -> Option<&toml::Value> {
+    pub fn option(&self, id: &str, key: &str) -> Option<&toml::Value> {
         self.plugins.get(id)?.options.get(key)
     }
 
