@@ -586,6 +586,8 @@ pub fn sync(config: &crate::config::Config) {
                     s.seen.clear();
                     s.listening = false;
                     publish(&mut s);
+                    // The tick may already be asleep: write it now.
+                    flush_status(&mut s, &snapshot(), true);
                     sockets
                 }
                 Err(_) => Vec::new(),
