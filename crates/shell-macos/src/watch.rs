@@ -153,10 +153,12 @@ fn check() {
     });
 }
 
-/// Check every two seconds for the life of the app.
+/// Check every ten seconds for the life of the app. Only logs depend on
+/// it, so the system may run it a few seconds late to batch wake-ups.
 pub fn start() {
     check();
     let block = block2::RcBlock::new(|_: std::ptr::NonNull<NSTimer>| check());
-    let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(2.0, true, &block) };
+    let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(10.0, true, &block) };
+    timer.setTolerance(3.0);
     TIMER.set(Some(timer));
 }

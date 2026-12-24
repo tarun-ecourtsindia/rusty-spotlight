@@ -5,11 +5,18 @@
 
 const ADDRESS = 'ws://127.0.0.1:47321/chrome';
 const RETRY = 3000;
+const MAX_RETRY = 60000;
 let socket;
 let timer;
 // Set once both sides proved themselves on the current socket.
 let trusted = false;
+// After a failed attempt the wait doubles, up to MAX_RETRY; tab events do
+// not try again before `quietUntil`.
 let retry = RETRY;
+let retryTimer;
+let quietUntil = 0;
+// The tab list as last sent on the current socket: the same list is not sent twice.
+let lastSent;
 
 // A random token kept in this profile's extension storage. Rusty finds it in
 // the profile's LevelDB files, which tells it which profile this is, and
@@ -32,10 +39,14 @@ async function hmac(key, message) {
 async function sendTabs() {
   if (!socket || socket.readyState !== WebSocket.OPEN || !trusted) return;
   const tabs = await chrome.tabs.query({windowType: 'normal'});
+  // Rusty reads only these three.
   const list = tabs
     .filter(tab => tab.id !== undefined && !tab.incognito)
-    .map(tab => ({id: tab.id, windowId: tab.windowId, title: tab.title || '', url: tab.url || '', active: tab.active}));
-  socket.send(JSON.stringify({type: 'tabs', tabs: list}));
+    .map(tab => ({id: tab.id, title: tab.title || '', url: tab.url || ''}));
+  const text = JSON.stringify({type: 'tabs', tabs: list});
+  if (text === lastSent || !socket || socket.readyState !== WebSocket.OPEN || !trusted) return;
+  lastSent = text;
+  socket.send(text);
 }
 
 function scheduleTabs() {
@@ -144,11 +155,15 @@ async function perform(message) {
   return {};
 }
 
-function connect() {
+// `soon`: an event, not the retry timer; it waits out a backoff.
+function connect(soon) {
   if (socket && socket.readyState <= WebSocket.OPEN) return;
+  if (soon && Date.now() < quietUntil) return;
+  clearTimeout(retryTimer);
   const current = new WebSocket(ADDRESS);
   socket = current;
   trusted = false;
+  lastSent = undefined;
   let proven = false; // this socket's own handshake
   const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
   current.onopen = () => {
@@ -162,8 +177,7 @@ function connect() {
       if (message.type !== 'prove' || typeof message.nonce !== 'string' || message.nonce.length < 16 || !Array.isArray(message.proofs)) return;
       const secret = await token;
       if (!message.proofs.includes(await hmac(secret, 'rusty:' + nonce))) {
-        retry = Math.min(retry * 2, 60000); // not Rusty, or it cannot read Chrome's files yet
-        current.close();
+        current.close(); // not Rusty, or it cannot read Chrome's files yet: backs off
         return;
       }
       const info = await chrome.identity.getProfileUserInfo({accountStatus: 'ANY'}).catch(() => ({}));
@@ -183,21 +197,32 @@ function connect() {
     }
   };
   current.onclose = () => {
-    if (socket === current) {
-      socket = undefined;
-      trusted = false;
-    }
-    // Rusty restarting: try again soon. The alarm covers longer outages.
-    setTimeout(connect, retry);
+    if (socket !== current) return; // replaced: the newer socket retries
+    socket = undefined;
+    trusted = false;
+    // A working link that closed (Rusty restarting) is tried again soon;
+    // each failed attempt after that waits twice as long, with jitter.
+    const wait = retry * (0.8 + Math.random() * 0.4);
+    if (!proven) retry = Math.min(retry * 2, MAX_RETRY);
+    quietUntil = Date.now() + wait;
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => connect(false), wait);
   };
 }
 
-for (const event of [chrome.tabs.onCreated, chrome.tabs.onUpdated, chrome.tabs.onRemoved, chrome.tabs.onActivated,
-  chrome.tabs.onAttached, chrome.tabs.onDetached, chrome.windows.onFocusChanged]) {
-  event.addListener(() => { connect(); scheduleTabs(); });
+// Only changes to the tab set, a title or an address are sent: switching
+// tabs or windows, or a page that is still loading, sends nothing.
+const changed = () => { connect(true); scheduleTabs(); };
+for (const event of [chrome.tabs.onCreated, chrome.tabs.onRemoved, chrome.tabs.onReplaced,
+  chrome.tabs.onAttached, chrome.tabs.onDetached]) {
+  event.addListener(changed);
 }
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if ('title' in change || 'url' in change) changed();
+});
+// Also mends a missed event: an unchanged list is not sent.
 chrome.alarms.create('reconnect', {periodInMinutes: 0.5});
-chrome.alarms.onAlarm.addListener(connect);
-chrome.runtime.onStartup.addListener(connect);
-chrome.runtime.onInstalled.addListener(connect);
-connect();
+chrome.alarms.onAlarm.addListener(changed);
+chrome.runtime.onStartup.addListener(() => connect(false));
+chrome.runtime.onInstalled.addListener(() => connect(false));
+connect(false);

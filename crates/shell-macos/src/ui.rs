@@ -1801,7 +1801,10 @@ impl Controller {
                 }
             }
         }
-        s.actions.borrow_mut().take();
+        // A Chrome change held back while the action list was open shows now.
+        if s.actions.borrow_mut().take().is_some() {
+            crate::wake::signal();
+        }
         self.show_rows();
     }
 
@@ -3452,7 +3455,7 @@ impl Controller {
         thread_local!(static SEEN: Cell<u64> = const { Cell::new(0) });
         let s = self.ivars();
         // An action list or a pending switch must not be replaced; the change
-        // stays unseen, so the list catches up once they end.
+        // stays unseen, and ending them signals for another look.
         if s.actions.borrow().is_some() || s.chrome_wait.borrow().is_some() {
             return;
         }
@@ -3532,7 +3535,10 @@ impl Controller {
 
     fn stop_chrome_wait(&self) {
         let s = self.ivars();
-        s.chrome_wait.borrow_mut().take();
+        // A Chrome change held back during the wait shows once it ends.
+        if s.chrome_wait.borrow_mut().take().is_some() {
+            crate::wake::signal();
+        }
         if let Some(timer) = s.chrome_timer.borrow_mut().take() {
             timer.invalidate();
         }
@@ -3767,6 +3773,8 @@ impl Controller {
         *s.rows.borrow_mut() = rows;
         s.selected.set(selected);
         self.show_rows();
+        // A Chrome change held back while the action list was open shows now.
+        crate::wake::signal();
         true
     }
 

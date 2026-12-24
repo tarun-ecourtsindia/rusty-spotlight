@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Rusty Spotlight Chrome spike",
   "description": "Phase 0 test: sends this profile's tab list to Rusty Spotlight on 127.0.0.1. No titles or URLs leave this Mac.",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0S4dOtK/k/wG5Y/i8NLWD7WmzKrU6Ni4B8s3sNxFIk4lQv+fC0MLMAs7HqDwmEkRL/e1ei/g9MsV8TDszS5IWIMMLNifhA2Pzj3z0SFGiqkWvzKJaZB19OZGsy0kZ0JQppiFJMuwQXQt4zBwKQN9BDfTbKFv2gO7lhFielIXZ5b8ltpE2RBeeS2oimrA1UpQiq9MAGCg7X5Bc3hrxS7VBS9YYNhake5RB0sqCibNzavnnN9bcPFVRoTHsObfY+1yzucwPjS9iD5vELLzvkqFK/dfBSi3JpsxXyRiti8t/u0vGJLkcOuJykUsGGuwEsk7fgyysuNtjLmob2qjC/3HawIDAQAB",
   "permissions": ["tabs", "storage", "alarms", "identity", "identity.email", "scripting"],
   "host_permissions": ["http://127.0.0.1/*", "*://*.youtube.com/*"],

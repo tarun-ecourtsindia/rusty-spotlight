@@ -34,6 +34,7 @@ mod surface;
 mod syssettings;
 mod theme;
 mod ui;
+mod wake;
 mod watch;
 
 use std::cell::RefCell;
@@ -47,6 +48,8 @@ use ui::Controller;
 
 thread_local! {
     static CONTROLLER: RefCell<Option<Retained<Controller>>> = const { RefCell::new(None) };
+    /// Requests from other copies, drained when [`wake::signal`] runs [`on_wake`].
+    static WAKES: RefCell<Option<std::sync::mpsc::Receiver<Wake>>> = const { RefCell::new(None) };
 }
 
 /// Work another thread hands to the main thread.
@@ -191,6 +194,29 @@ fn diagnostics(args: &[String]) -> bool {
     true
 }
 
+/// On the main thread, when another thread signalled: answer other copies,
+/// and show a changed Chrome index if the panel lists it.
+extern "C" fn on_wake(_: *mut std::ffi::c_void) {
+    loop {
+        let Some(wake) = WAKES.with_borrow(|rx| rx.as_ref().and_then(|rx| rx.try_recv().ok())) else { break };
+        let controller = CONTROLLER.with_borrow(|c| c.clone());
+        match wake {
+            Wake::Show => {
+                if let Some(controller) = controller {
+                    controller.show();
+                }
+            }
+            Wake::Rows(query, reply) => {
+                let _ = reply.send(controller.map(|c| c.describe_rows(&query)).unwrap_or_default());
+            }
+        }
+    }
+    let controller = CONTROLLER.with_borrow(|c| c.clone());
+    if let Some(controller) = controller {
+        controller.chrome_refresh();
+    }
+}
+
 fn toggle_panel() {
     // Clone the handle out so no borrow is held while AppKit runs.
     let controller = CONTROLLER.with_borrow(|c| c.clone());
@@ -284,27 +310,8 @@ fn main() {
 
     let (wake_tx, wake_rx) = std::sync::mpsc::channel::<Wake>();
     instance::listen(wake_tx);
-    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
-        while let Ok(wake) = wake_rx.try_recv() {
-            match wake {
-                Wake::Show => {
-                    let controller = CONTROLLER.with_borrow(|c| c.clone());
-                    if let Some(controller) = controller {
-                        controller.show();
-                    }
-                }
-                Wake::Rows(query, reply) => {
-                    let controller = CONTROLLER.with_borrow(|c| c.clone());
-                    let _ = reply.send(controller.map(|c| c.describe_rows(&query)).unwrap_or_default());
-                }
-            }
-        }
-        let controller = CONTROLLER.with_borrow(|c| c.clone());
-        if let Some(controller) = controller {
-            controller.chrome_refresh();
-        }
-    });
-    let _wake_timer = unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.25, true, &block) };
+    WAKES.set(Some(wake_rx));
+    wake::install(on_wake);
 
     // Usually already started by the controller's plugin sync; harmless twice.
     browser::sync(&config);

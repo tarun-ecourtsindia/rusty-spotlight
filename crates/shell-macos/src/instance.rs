@@ -56,7 +56,8 @@ pub fn ask(line: &str) -> Option<String> {
     Some(answer)
 }
 
-/// Listen for other copies. Each request is sent on `tx` for the main thread.
+/// Listen for other copies. Each request is sent on `tx` for the main thread,
+/// which [`crate::wake::signal`] then wakes.
 /// Only the lock owner calls this, so removing a stale socket is safe.
 pub fn listen(tx: Sender<crate::Wake>) {
     let Some(path) = dir().map(|d| d.join("instance.sock")) else { return };
@@ -85,12 +86,15 @@ fn answer(mut stream: UnixStream, tx: &Sender<crate::Wake>) {
     let _ = (&mut stream).take(4096).read_to_string(&mut line);
     let line = line.trim_end();
     if line == "show" {
-        let _ = tx.send(crate::Wake::Show);
+        if tx.send(crate::Wake::Show).is_ok() {
+            crate::wake::signal();
+        }
     } else if let Some(query) = line.strip_prefix("rows ").or((line == "rows").then_some("")) {
         let (reply, answer) = std::sync::mpsc::channel();
         if tx.send(crate::Wake::Rows(query.to_string(), reply)).is_err() {
             return;
         }
+        crate::wake::signal();
         if let Ok(text) = answer.recv_timeout(Duration::from_secs(3)) {
             let _ = stream.write_all(text.as_bytes());
         }

@@ -39,13 +39,15 @@ pub const DEFAULT_PORT: u16 = 47321;
 const PROTOCOL: u32 = 2;
 /// The extension version this build expects. An older one is asked to reload
 /// itself, which picks up its files from disk.
-const EXTENSION_VERSION: &str = "0.0.5";
+const EXTENSION_VERSION: &str = "0.0.6";
 /// How long a command waits for Chrome before it is reported as failed.
 pub const COMMAND_DEADLINE: Duration = Duration::from_secs(3);
 const PING_EVERY: Duration = Duration::from_secs(20);
 /// A connection that sent nothing for this long, pongs included, is closed.
 const SILENT_AFTER: Duration = Duration::from_secs(70);
 const TICK: Duration = Duration::from_secs(5);
+/// The status file is written at most this often; the tick writes the rest.
+const STATUS_EVERY: Duration = Duration::from_secs(2);
 const MAX_MESSAGE: usize = 16 << 20;
 
 fn now() -> f64 {
@@ -67,7 +69,7 @@ fn status_path() -> PathBuf {
 // ------------------------------------------------------------ Chrome's files
 
 /// One Chrome profile as `Local State` describes it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChromeProfile {
     pub dir: String,
     pub name: String,
@@ -195,6 +197,8 @@ struct Conn {
     unmatched: Option<String>,
     tabs: Vec<Entry>,
     last_snapshot_bytes: usize,
+    /// A hash of the last tab list as sent: the same list again changes nothing.
+    tabs_digest: Option<u64>,
     /// What the hello said; commands go only to [`EXTENSION_VERSION`].
     extension_version: String,
     writer: Writer,
@@ -218,6 +222,9 @@ struct State {
     conns: BTreeMap<u64, Conn>,
     rejected: u64,
     revision: u64,
+    /// The status file is behind the state.
+    status_dirty: bool,
+    status_written: Option<Instant>,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -271,7 +278,8 @@ fn publish(s: &mut State) {
         }
     }
     let snapshot = Arc::new(Snapshot { revision: s.revision, profiles, entries });
-    save_status(s, &snapshot);
+    s.status_dirty = true;
+    flush_status(s, &snapshot, false);
     if let Ok(mut links) = links().lock() {
         links.clear();
         for (id, conn) in &s.conns {
@@ -283,6 +291,24 @@ fn publish(s: &mut State) {
     if let Ok(mut slot) = current().lock() {
         *slot = snapshot;
     }
+    // The panel shows the change if it lists Chrome.
+    crate::wake::signal();
+}
+
+/// Write the status file if it is behind: at once, unless it was written
+/// moments ago (`force` aside), in which case the tick writes it.
+fn flush_status(s: &mut State, snapshot: &Snapshot, force: bool) {
+    if !s.status_dirty || (!force && s.status_written.is_some_and(|t| t.elapsed() < STATUS_EVERY)) {
+        return;
+    }
+    s.status_dirty = false;
+    s.status_written = Some(Instant::now());
+    save_status(s, snapshot);
+}
+
+/// Whether two link lists say the same thing.
+fn same_links(a: &[Entry], b: &[Entry]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.id == y.id && x.title == y.title && x.url == y.url)
 }
 
 /// Where commands for a profile go, kept apart from the state so the main
@@ -381,9 +407,13 @@ fn refresh_files(s: &mut State) -> bool {
     if s.seen.get(&local_state) != Some(&stamp) || s.chrome_error.is_some() {
         match read_profiles(&root) {
             Ok(list) => {
-                s.profiles = list;
-                s.chrome_error = None;
                 s.seen.insert(local_state, stamp);
+                // Chrome rewrites the file often; the same profiles change nothing.
+                let recovered = s.chrome_error.take().is_some();
+                if list == s.profiles && !recovered {
+                    return refresh_bookmarks(s, &root);
+                }
+                s.profiles = list;
                 // A profile that disappeared takes its bookmarks and tabs with
                 // it; one that is back brings its proven connection back.
                 let dirs: Vec<String> = s.profiles.iter().map(|p| p.dir.clone()).collect();
@@ -412,16 +442,26 @@ fn refresh_files(s: &mut State) -> bool {
             }
         }
     }
+    refresh_bookmarks(s, &root) || changed
+}
+
+/// Re-read the bookmark files whose modification time changed. Returns
+/// whether any profile's bar links changed.
+fn refresh_bookmarks(s: &mut State, root: &Path) -> bool {
+    let mut changed = false;
     for p in s.profiles.clone() {
         let folder = root.join(&p.dir);
         let stamps: Vec<(PathBuf, Option<SystemTime>)> = BOOKMARK_FILES.iter().map(|f| folder.join(f)).map(|f| { let m = mtime(&f); (f, m) }).collect();
         let stale = !s.bookmarks.contains_key(&p.dir) || stamps.iter().any(|(f, m)| s.seen.get(f) != Some(m));
         if stale {
-            s.bookmarks.insert(p.dir.clone(), bar_links(&p.dir, &folder));
+            let links = bar_links(&p.dir, &folder);
+            if !s.bookmarks.get(&p.dir).is_some_and(|old| same_links(old, &links)) {
+                s.bookmarks.insert(p.dir.clone(), links);
+                changed = true;
+            }
             for (f, m) in stamps {
                 s.seen.insert(f, m);
             }
-            changed = true;
         }
     }
     changed
@@ -517,6 +557,9 @@ pub fn sync(config: &crate::config::Config) {
     } else if on && !was {
         LISTENING.store(true, Ordering::Release);
         eprintln!("[rs] chrome: on again");
+        if let Some(ticker) = TICKER.get() {
+            ticker.unpark();
+        }
         std::thread::spawn(|| {
             // Switched off again meanwhile: that thread owns the state now.
             if let Ok(mut s) = state().lock()
@@ -571,6 +614,8 @@ fn start(port: u16, allowed: Vec<String>) {
             if let Ok(mut s) = state().lock() {
                 s.error = Some(e.to_string());
                 publish(&mut s);
+                // No tick runs to write it later.
+                flush_status(&mut s, &snapshot(), true);
             }
             return;
         }
@@ -593,22 +638,34 @@ fn start(port: u16, allowed: Vec<String>) {
             std::thread::spawn(move || serve(stream, id, &allowed));
         }
     });
-    std::thread::spawn(tick);
+    let ticker = std::thread::spawn(tick);
+    let _ = TICKER.set(ticker.thread().clone());
 }
 
+/// The tick's thread, woken when the plugin is switched on again.
+static TICKER: OnceLock<std::thread::Thread> = OnceLock::new();
+
 /// Every few seconds: notice changed Chrome files, keep each extension's
-/// worker awake, close connections that went silent, and fail commands that
-/// were never answered.
+/// worker awake, close connections that went silent, fail commands that
+/// were never answered, and write the status file if it is behind. While
+/// the plugin is off it sleeps until switched on.
 fn tick() {
     loop {
         std::thread::sleep(TICK);
-        if !ENABLED.load(Ordering::Acquire) {
-            continue;
-        }
+        let on = ENABLED.load(Ordering::Acquire);
         let (pings, silent): (Vec<Writer>, Vec<(u64, Arc<TcpStream>)>) = {
             let Ok(mut s) = state().lock() else { return };
-            if refresh_files(&mut s) {
+            if on && refresh_files(&mut s) {
                 publish(&mut s);
+            }
+            flush_status(&mut s, &snapshot(), true);
+            if !on {
+                drop(s);
+                // `sync` unparks it; a wake-up while still off parks again.
+                while !ENABLED.load(Ordering::Acquire) {
+                    std::thread::park();
+                }
+                continue;
             }
             let silent = s.conns.iter().filter(|(_, c)| c.heard.elapsed() > SILENT_AFTER).map(|(id, c)| (*id, c.socket.clone())).collect();
             let pings = s
@@ -681,6 +738,7 @@ fn serve(stream: TcpStream, id: u64, allowed: &[String]) {
             unmatched: Some("waiting for the handshake".into()),
             tabs: Vec::new(),
             last_snapshot_bytes: 0,
+            tabs_digest: None,
             extension_version: String::new(),
             writer: writer.clone(),
             socket: Arc::new(socket),
@@ -796,8 +854,18 @@ fn read_loop(reader: &mut WebSocket<TcpStream>, id: u64, extension_id: &str, wri
             }
             Ok(Incoming::Tabs { tabs }) if trusted => {
                 let bytes = text.len();
+                let digest = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    text.hash(&mut h);
+                    h.finish()
+                };
                 if let Ok(mut s) = state().lock() {
-                    if let Some(conn) = s.conns.get_mut(&id) {
+                    // The same list again (a page that only finished loading) changes nothing.
+                    if let Some(conn) = s.conns.get_mut(&id)
+                        && conn.tabs_digest != Some(digest)
+                    {
+                        conn.tabs_digest = Some(digest);
                         let dir = conn.proven.as_ref().map(|(dir, _)| dir.clone()).unwrap_or_default();
                         conn.tabs = tabs
                             .into_iter()

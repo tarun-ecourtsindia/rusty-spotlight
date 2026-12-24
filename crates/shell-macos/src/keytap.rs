@@ -137,12 +137,18 @@ pub fn start(on_press: impl Fn() + 'static) {
     }
 }
 
-/// Called every couple of seconds: picks up a permission granted since
-/// launch, and logs a press the Carbon hotkey never delivered.
+/// Called every few seconds: picks up a permission granted since launch,
+/// and logs a press the Carbon hotkey never delivered.
 pub fn tick() {
     if ON_PRESS.with_borrow(Option::is_some) && TAP.get().is_null() && unsafe { CGPreflightListenEventAccess() } && !create() && !WARNED.replace(true) {
         event_log("key tap could not be created although Input Monitoring is allowed");
     }
+    forget_old_presses();
+}
+
+/// Drop tap presses too old to be matched, logging each: the Carbon
+/// hotkey never delivered them.
+fn forget_old_presses() {
     let lost = PENDING.with_borrow_mut(|p| {
         let before = p.len();
         p.retain(|t| t.elapsed() < SAME_PRESS);
@@ -156,10 +162,8 @@ pub fn tick() {
 /// The Carbon hotkey fired. True if the tap already acted on this press, in
 /// which case the event is ignored.
 pub fn claim() -> bool {
-    PENDING.with_borrow_mut(|p| {
-        p.retain(|t| t.elapsed() < SAME_PRESS);
-        p.pop_front().is_some()
-    })
+    forget_old_presses();
+    PENDING.with_borrow_mut(|p| p.pop_front().is_some())
 }
 
 pub fn active() -> bool {
